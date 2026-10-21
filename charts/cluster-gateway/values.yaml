@@ -31,3 +31,8 @@ clusterCredentialProviders:
   describeInterval:
   # Keeps trusting a CA the provider stopped returning for this long; 0 drops it at once (built-in: 168h)
   caRetention:
+
+tls:
+  autoGenerateCert: true
+  # Bare secret name (not namespaced). The secret is created in secretNamespace.
+  secretName: cluster-gateway-tls
