@@ -56,7 +56,7 @@ func NewVirtualClusterClient(cli client.Client, namespace string, withControlPla
 }
 
 func (c *virtualClusterClient) Get(ctx context.Context, name string) (*VirtualCluster, error) {
-	if name == ClusterLocalName {
+	if c.withControlPlane && name == ClusterLocalName {
 		return NewLocalCluster(), nil
 	}
 	key := types.NamespacedName{Name: name, Namespace: c.namespace}
@@ -104,8 +104,10 @@ func (c *virtualClusterClient) List(ctx context.Context, options ...client.ListO
 	for _, opt := range options {
 		opt.ApplyToList(opts)
 	}
-	local := NewLocalCluster()
-	clusters := &VirtualClusterList{Items: []VirtualCluster{*local}}
+	clusters := &VirtualClusterList{}
+	if c.withControlPlane {
+		clusters.Items = append(clusters.Items, *NewLocalCluster())
+	}
 
 	secrets := &corev1.SecretList{}
 	err := c.Client.List(ctx, secrets, virtualClusterSelector{selector: opts.LabelSelector, requireCredentialType: true, namespace: c.namespace})
