@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -29,21 +30,21 @@ func NewFromFiles(certFile, keyFile, caFile string, pollInterval time.Duration) 
 		pollInterval = DefaultPollInterval
 	}
 	s := &fromFiles{certFile: certFile, keyFile: keyFile, caFile: caFile, interval: pollInterval}
-	if _, err := s.load(); err != nil {
+	if _, _, err := s.load(); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
 // load reads the three files and swaps them in if they changed and form a valid set.
-// A failed load keeps the previous certificate.
-func (s *fromFiles) load() (bool, error) {
+// A failed load keeps the previous certificate. It returns the hashes of what it read.
+func (s *fromFiles) load() ([3][sha256.Size]byte, bool, error) {
 	var data [3][]byte
 	var sums [3][sha256.Size]byte
 	for i, f := range []string{s.certFile, s.keyFile, s.caFile} {
 		b, err := os.ReadFile(f)
 		if err != nil {
-			return false, fmt.Errorf("read serving certificate file: %w", err)
+			return sums, false, fmt.Errorf("read serving certificate file: %w", err)
 		}
 		data[i], sums[i] = b, sha256.Sum256(b)
 	}
@@ -51,19 +52,19 @@ func (s *fromFiles) load() (bool, error) {
 	unchanged := sums == s.sums
 	s.mu.RUnlock()
 	if unchanged {
-		return false, nil
+		return sums, false, nil
 	}
 	cert, err := tls.X509KeyPair(data[0], data[1])
 	if err != nil {
-		return false, fmt.Errorf("load serving certificate %s: %w", s.certFile, err)
+		return sums, false, fmt.Errorf("load serving certificate %s: %w", s.certFile, err)
 	}
 	if !x509.NewCertPool().AppendCertsFromPEM(data[2]) {
-		return false, errors.New("no CA certificate in " + s.caFile)
+		return sums, false, errors.New("no CA certificate in " + s.caFile)
 	}
 	s.mu.Lock()
 	s.sums, s.cert, s.ca = sums, &cert, data[2]
 	s.mu.Unlock()
-	return true, nil
+	return sums, true, nil
 }
 
 func (s *fromFiles) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -81,13 +82,19 @@ func (s *fromFiles) CAPEM() []byte {
 func (s *fromFiles) Run(ctx context.Context, onChange func()) error {
 	t := time.NewTicker(s.interval)
 	defer t.Stop()
+	var lastFailed [3][sha256.Size]byte
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-t.C:
-			// A bad or partial set on disk is retried on the next tick.
-			if changed, err := s.load(); err == nil && changed {
+			// A bad or partial set on disk is retried on the next tick; warn once per content.
+			sums, changed, err := s.load()
+			switch {
+			case err != nil && sums != lastFailed:
+				lastFailed = sums
+				slog.Warn("serving certificate reload failed", "error", err)
+			case changed:
 				onChange()
 			}
 		}

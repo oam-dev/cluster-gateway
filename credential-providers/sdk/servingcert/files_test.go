@@ -1,6 +1,7 @@
 package servingcert
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -11,7 +12,10 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"log/slog"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,6 +63,24 @@ func newPEMSet() pemSet {
 		key:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
 		ca:   pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
 	}
+}
+
+// syncBuffer is a bytes.Buffer safe to write from Run's goroutine while a spec reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func leafDER(set pemSet) []byte {
@@ -117,6 +139,9 @@ var _ = Describe("NewFromFiles", func() {
 		)
 
 		BeforeEach(func() {
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(GinkgoWriter, nil)))
+			DeferCleanup(func() { slog.SetDefault(prev) })
 			first = newPEMSet()
 			publish(first)
 			var err error
@@ -154,6 +179,23 @@ var _ = Describe("NewFromFiles", func() {
 			leaf, err := handshake(src, src.CAPEM(), host)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(leaf.Raw).To(Equal(leafDER(first)))
+		})
+
+		It("warns once about a persistently bad replacement without key material", func() {
+			var buf syncBuffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+			DeferCleanup(func() { slog.SetDefault(prev) })
+
+			bad := newPEMSet()
+			bad.key = newPEMSet().key
+			publish(bad)
+			Eventually(buf.String, 2*poll, poll/4).Should(ContainSubstring("serving certificate reload failed"))
+			Consistently(func() int {
+				return strings.Count(buf.String(), "serving certificate reload failed")
+			}, 5*poll, poll).Should(Equal(1))
+			Expect(buf.String()).NotTo(ContainSubstring("PRIVATE KEY"))
+			Expect(buf.String()).NotTo(ContainSubstring(string(bad.key)))
 		})
 	})
 
