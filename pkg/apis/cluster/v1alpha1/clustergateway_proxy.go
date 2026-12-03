@@ -103,11 +103,16 @@ func (c *ClusterGatewayProxy) Connect(ctx context.Context, id string, options ru
 	if !ok {
 		return nil, fmt.Errorf("no parent storage found")
 	}
-	parentObj, err := parentStorage.Get(ctx, id, &metav1.GetOptions{})
+	// Reads served to API clients carry no credential, so the proxy resolves
+	// it in process instead of going through the REST Getter.
+	resolver, ok := parentStorage.(credentialResolver)
+	if !ok {
+		return nil, fmt.Errorf("parent storage cannot resolve cluster credentials")
+	}
+	clusterGateway, err := resolver.getWithCredential(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("no such cluster %v", id)
 	}
-	clusterGateway := parentObj.(*ClusterGateway)
 
 	reqInfo, _ := request.RequestInfoFrom(ctx)
 	factory := request.RequestInfoFactory{
