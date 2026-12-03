@@ -1,0 +1,58 @@
+// Package auth authenticates the gRPC caller of a credential provider with a Kubernetes TokenReview.
+package auth
+
+import (
+	"context"
+	"slices"
+	"strings"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	authnv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+)
+
+// Audience returns the token audience cluster-gateway uses for the named provider.
+func Audience(providerName string) string {
+	return "cluster-gateway.cluster.core.oam.dev/credential-provider/" + providerName
+}
+
+// Authenticator admits only the allowed caller presenting a token for the audience.
+type Authenticator struct {
+	client        kubernetes.Interface
+	audience      string
+	allowedCaller string
+}
+
+// New returns an Authenticator. allowedCaller is the full username, e.g. system:serviceaccount:<ns>:<name>.
+func New(client kubernetes.Interface, audience, allowedCaller string) *Authenticator {
+	return &Authenticator{client: client, audience: audience, allowedCaller: allowedCaller}
+}
+
+// Authenticate reads the gRPC metadata from ctx. It returns a gRPC status error.
+// Error messages are fixed strings so the bearer token never leaks into them.
+func (a *Authenticator) Authenticate(ctx context.Context) error {
+	md, _ := metadata.FromIncomingContext(ctx)
+	values := md.Get("authorization")
+	if len(values) != 1 {
+		return status.Error(codes.Unauthenticated, "expected exactly one authorization header")
+	}
+	scheme, token, _ := strings.Cut(values[0], " ")
+	if !strings.EqualFold(scheme, "bearer") || token == "" {
+		return status.Error(codes.Unauthenticated, "expected a bearer token")
+	}
+
+	review, err := a.client.AuthenticationV1().TokenReviews().Create(ctx, &authnv1.TokenReview{
+		Spec: authnv1.TokenReviewSpec{Token: token, Audiences: []string{a.audience}},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		return status.Error(codes.Unavailable, "token review failed")
+	}
+	s := review.Status
+	if !s.Authenticated || s.User.Username != a.allowedCaller || !slices.Contains(s.Audiences, a.audience) {
+		return status.Error(codes.Unauthenticated, "caller not allowed")
+	}
+	return nil
+}
