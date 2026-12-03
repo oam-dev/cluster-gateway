@@ -185,13 +185,20 @@ func TestProxyHandler(t *testing.T) {
 			assert.Equal(t, 200, resp.StatusCode)
 			assert.Equal(t, gopath.Join(c.endpointPath, path), receivingReq.URL.Path)
 			assert.Equal(t, c.expectedQuery, receivingReq.URL.RawQuery)
+			// The fake parent redacts Get, so the token arrives only if the
+			// proxy resolved the credential through getWithCredential.
+			assert.Equal(t, "Bearer "+c.parent.obj.Spec.Access.Credential.ServiceAccountToken, receivingReq.Header.Get("Authorization"))
 		})
 	}
 }
 
 var _ rest.Storage = &fakeParentStorage{}
 var _ rest.Getter = &fakeParentStorage{}
+var _ credentialResolver = &fakeParentStorage{}
 
+// fakeParentStorage mirrors the real storage: Get serves the object without
+// credential material, getWithCredential returns it in full. A proxy that
+// resolved its target through Get would therefore fail to authenticate.
 type fakeParentStorage struct {
 	obj *ClusterGateway
 	err error
@@ -204,6 +211,17 @@ func (f *fakeParentStorage) New() runtime.Object {
 func (f *fakeParentStorage) Destroy() {}
 
 func (f *fakeParentStorage) Get(ctx context.Context, name string, options *metav1.GetOptions) (runtime.Object, error) {
+	if f.err != nil || f.obj == nil {
+		return nil, f.err
+	}
+	redacted := f.obj.DeepCopy()
+	if cred := redacted.Spec.Access.Credential; cred != nil {
+		redacted.Spec.Access.Credential = &ClusterAccessCredential{Type: cred.Type}
+	}
+	return redacted, nil
+}
+
+func (f *fakeParentStorage) getWithCredential(ctx context.Context, name string) (*ClusterGateway, error) {
 	return f.obj, f.err
 }
 
