@@ -23,6 +23,6 @@ import "github.com/spf13/pflag"
 var VirtualClusterWithControlPlane = true
 
 func AddVirtualClusterFlags(set *pflag.FlagSet) {
-	set.BoolVarP(&VirtualClusterWithControlPlane, "virtual-clutser-with-control-plane", "", VirtualClusterWithControlPlane,
+	set.BoolVarP(&VirtualClusterWithControlPlane, "virtual-cluster-with-control-plane", "", VirtualClusterWithControlPlane,
 		"if the control plane should be treated as one default virtual clusters")
 }
