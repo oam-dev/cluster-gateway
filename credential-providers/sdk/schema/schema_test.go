@@ -82,5 +82,12 @@ var _ = Describe("Validator", func() {
 		Entry("root type is not object", `{"type":"string"}`),
 		Entry("CEL rule does not compile", `{"type":"object","properties":{"region":{"type":"string"}},"x-kubernetes-validations":[{"rule":"self.("}]}`),
 		Entry("nested CEL rule does not compile", `{"type":"object","properties":{"region":{"type":"string","x-kubernetes-validations":[{"rule":"self.("}]}}}`),
+		Entry("root CEL rule uses a resource-root field", `{"type":"object","properties":{"region":{"type":"string"}},"x-kubernetes-validations":[{"rule":"!has(self.kind)"}]}`),
+		Entry("CEL rule inside allOf", `{"type":"object","properties":{"region":{"type":"string"}},"allOf":[{"x-kubernetes-validations":[{"rule":"false","message":"never"}]}]}`),
+		Entry("CEL rule inside anyOf", `{"type":"object","properties":{"region":{"type":"string"}},"anyOf":[{"x-kubernetes-validations":[{"rule":"false"}]}]}`),
+		Entry("CEL rule inside oneOf", `{"type":"object","properties":{"region":{"type":"string"}},"oneOf":[{"x-kubernetes-validations":[{"rule":"false"}]}]}`),
+		Entry("CEL rule inside not", `{"type":"object","properties":{"region":{"type":"string"}},"not":{"x-kubernetes-validations":[{"rule":"false"}]}}`),
+		Entry("CEL rule nested under allOf properties", `{"type":"object","properties":{"region":{"type":"string"}},"allOf":[{"properties":{"region":{"x-kubernetes-validations":[{"rule":"false"}]}}}]}`),
+		Entry("CEL rule inside allOf of a property", `{"type":"object","properties":{"region":{"type":"string","allOf":[{"x-kubernetes-validations":[{"rule":"false"}]}]}}}`),
 	)
 })

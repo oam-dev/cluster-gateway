@@ -51,7 +51,7 @@ func Compile(schemaJSON []byte) (*Validator, error) {
 		return nil, fmt.Errorf("build structural schema: %w", err)
 	}
 	// cel.NewValidator keeps compile errors private until Validate runs, so check the rules here.
-	if err := compileRules(structural, field.NewPath("schema"), true); err != nil {
+	if err := compileRules(structural, field.NewPath("schema")); err != nil {
 		return nil, err
 	}
 	return &Validator{
@@ -61,8 +61,13 @@ func Compile(schemaJSON []byte) (*Validator, error) {
 	}, nil
 }
 
-func compileRules(s *structuralschema.Structural, path *field.Path, root bool) error {
-	results, err := cel.Compile(s, model.SchemaDeclType(s, root), celconfig.PerCallLimit,
+// compileRules builds each node's CEL type with isResourceRoot=false, as cel.NewValidator does.
+func compileRules(s *structuralschema.Structural, path *field.Path) error {
+	// The runtime validator neither compiles nor enforces rules under allOf, anyOf, oneOf or not.
+	if junctorHasRules(s.ValueValidation) {
+		return fmt.Errorf("%s: x-kubernetes-validations under allOf, anyOf, oneOf or not are not supported", path)
+	}
+	results, err := cel.Compile(s, model.SchemaDeclType(s, false), celconfig.PerCallLimit,
 		environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()), cel.NewExpressionsEnvLoader())
 	if err != nil {
 		return fmt.Errorf("%s: compile CEL rules: %w", path, err)
@@ -77,19 +82,51 @@ func compileRules(s *structuralschema.Structural, path *field.Path, root bool) e
 	}
 	for _, k := range sortedKeys(s.Properties) {
 		p := s.Properties[k]
-		if err := compileRules(&p, path.Child("properties", k), false); err != nil {
+		if err := compileRules(&p, path.Child("properties", k)); err != nil {
 			return err
 		}
 	}
 	if s.Items != nil {
-		if err := compileRules(s.Items, path.Child("items"), false); err != nil {
+		if err := compileRules(s.Items, path.Child("items")); err != nil {
 			return err
 		}
 	}
 	if s.AdditionalProperties != nil && s.AdditionalProperties.Structural != nil {
-		return compileRules(s.AdditionalProperties.Structural, path.Child("additionalProperties"), false)
+		return compileRules(s.AdditionalProperties.Structural, path.Child("additionalProperties"))
 	}
 	return nil
+}
+
+func junctorHasRules(v *structuralschema.ValueValidation) bool {
+	if v == nil {
+		return false
+	}
+	nested := append(append(append([]structuralschema.NestedValueValidation{}, v.AllOf...), v.AnyOf...), v.OneOf...)
+	if v.Not != nil {
+		nested = append(nested, *v.Not)
+	}
+	for i := range nested {
+		if nestedHasRules(&nested[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func nestedHasRules(n *structuralschema.NestedValueValidation) bool {
+	if n == nil {
+		return false
+	}
+	if len(n.XValidations) > 0 || junctorHasRules(&n.ValueValidation) || nestedHasRules(n.Items) || nestedHasRules(n.AdditionalProperties) {
+		return true
+	}
+	for k := range n.Properties {
+		p := n.Properties[k]
+		if nestedHasRules(&p) {
+			return true
+		}
+	}
+	return false
 }
 
 func sortedKeys(m map[string]structuralschema.Structural) []string {
