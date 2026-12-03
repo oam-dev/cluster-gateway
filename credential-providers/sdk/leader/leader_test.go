@@ -2,14 +2,20 @@ package leader
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -35,7 +41,7 @@ func (r *recorder) list() []string {
 	return append([]string(nil), r.events...)
 }
 
-func config(client *fake.Clientset, id string, r *recorder) Config {
+func config(client kubernetes.Interface, id string, r *recorder) Config {
 	return Config{
 		Client:        client,
 		Namespace:     ns,
@@ -44,9 +50,51 @@ func config(client *fake.Clientset, id string, r *recorder) Config {
 		LeaseDuration: time.Second,
 		RenewDeadline: 400 * time.Millisecond,
 		RetryPeriod:   100 * time.Millisecond,
-		OnStarted:     func(context.Context) { r.add("started:" + id) },
-		OnStopped:     func() { r.add("stopped:" + id) },
+		OnStarted: func(ctx context.Context) {
+			r.add("started:" + id)
+			<-ctx.Done()
+		},
+		OnStopped: func() { r.add("stopped:" + id) },
 	}
+}
+
+type hangingClient struct {
+	*fake.Clientset
+	hang *atomic.Bool
+}
+
+func (h hangingClient) CoordinationV1() coordinationv1client.CoordinationV1Interface {
+	return hangingCoordination{h.Clientset.CoordinationV1(), h.hang}
+}
+
+type hangingCoordination struct {
+	coordinationv1client.CoordinationV1Interface
+	hang *atomic.Bool
+}
+
+func (h hangingCoordination) Leases(namespace string) coordinationv1client.LeaseInterface {
+	return hangingLeases{h.CoordinationV1Interface.Leases(namespace), h.hang}
+}
+
+type hangingLeases struct {
+	coordinationv1client.LeaseInterface
+	hang *atomic.Bool
+}
+
+func (h hangingLeases) Get(ctx context.Context, name string, opts metav1.GetOptions) (*coordinationv1.Lease, error) {
+	if h.hang.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return h.LeaseInterface.Get(ctx, name, opts)
+}
+
+func (h hangingLeases) Update(ctx context.Context, l *coordinationv1.Lease, opts metav1.UpdateOptions) (*coordinationv1.Lease, error) {
+	if h.hang.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return h.LeaseInterface.Update(ctx, l, opts)
 }
 
 type running struct {
@@ -138,6 +186,44 @@ var _ = Describe("Run", func() {
 		Eventually(a.done, 2*time.Second).Should(Receive(BeNil()))
 		Expect(holder(client)).To(BeEmpty())
 		Expect(r.list()).To(Equal([]string{"started:a", "stopped:a"}))
+	})
+
+	It("stops leading when renewal fails and leads again once the API recovers", func() {
+		var failing atomic.Bool
+		client.PrependReactor("update", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failing.Load() {
+				return true, nil, errors.New("api unavailable")
+			}
+			return false, nil, nil
+		})
+		c := config(client, "a", r)
+		start(c)
+		Eventually(r.list, 2*time.Second).Should(Equal([]string{"started:a"}))
+
+		failing.Store(true)
+		Eventually(r.list, c.RenewDeadline+2*c.RetryPeriod+100*time.Millisecond).
+			Should(Equal([]string{"started:a", "stopped:a"}))
+
+		failing.Store(false)
+		Eventually(r.list, 3*time.Second).Should(Equal([]string{"started:a", "stopped:a", "started:a"}))
+	})
+
+	It("stops leading within the renew deadline when the API hangs", func() {
+		var hang atomic.Bool
+		var once sync.Once
+		cancelled := make(chan struct{})
+		c := config(hangingClient{client, &hang}, "a", r)
+		c.OnStarted = func(ctx context.Context) {
+			r.add("started:a")
+			<-ctx.Done()
+			once.Do(func() { close(cancelled) })
+		}
+		start(c)
+		DeferCleanup(func() { hang.Store(false) })
+		Eventually(r.list, 2*time.Second).Should(ContainElement("started:a"))
+
+		hang.Store(true)
+		Eventually(cancelled, c.RenewDeadline+2*c.RetryPeriod+100*time.Millisecond).Should(BeClosed())
 	})
 
 	It("rejects a renew deadline not shorter than the lease", func() {

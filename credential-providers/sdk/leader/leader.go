@@ -4,6 +4,7 @@ package leader
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -42,11 +43,46 @@ func Run(ctx context.Context, c Config) error {
 			return err
 		}
 	}
+	release(c)
 	return nil
+}
+
+func lock(c Config) *resourcelock.LeaseLock {
+	return &resourcelock.LeaseLock{
+		LeaseMeta:  metav1.ObjectMeta{Name: c.LeaseName, Namespace: c.Namespace},
+		Client:     c.Client.CoordinationV1(),
+		LockConfig: resourcelock.ResourceLockConfig{Identity: c.Identity},
+	}
+}
+
+// release clears the holder if this process still holds the Lease. On failure
+// the Lease simply expires.
+func release(c Config) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.RenewDeadline)
+	defer cancel()
+	l := lock(c)
+	rec, _, err := l.Get(ctx)
+	if err == nil && rec.HolderIdentity != c.Identity {
+		return
+	}
+	if err == nil {
+		now := metav1.Now()
+		err = l.Update(ctx, resourcelock.LeaderElectionRecord{
+			LeaseDurationSeconds: 1,
+			LeaderTransitions:    rec.LeaderTransitions,
+			AcquireTime:          now,
+			RenewTime:            now,
+		})
+	}
+	if err != nil {
+		slog.Warn("could not release leader Lease; it will expire", "lease", c.LeaseName, "err", err)
+	}
 }
 
 // runOnce runs one election term. OnStopped runs only if this term led, and
 // only after OnStarted has returned, so two terms never overlap.
+// ReleaseOnCancel is off so a failed renewal cancels the leadership ctx at once;
+// Run releases the Lease itself on shutdown.
 func runOnce(ctx context.Context, c Config) error {
 	var (
 		mu      sync.Mutex
@@ -55,15 +91,11 @@ func runOnce(ctx context.Context, c Config) error {
 		stopped = make(chan struct{})
 	)
 	le, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
-		Lock: &resourcelock.LeaseLock{
-			LeaseMeta:  metav1.ObjectMeta{Name: c.LeaseName, Namespace: c.Namespace},
-			Client:     c.Client.CoordinationV1(),
-			LockConfig: resourcelock.ResourceLockConfig{Identity: c.Identity},
-		},
+		Lock:            lock(c),
 		LeaseDuration:   c.LeaseDuration,
 		RenewDeadline:   c.RenewDeadline,
 		RetryPeriod:     c.RetryPeriod,
-		ReleaseOnCancel: true,
+		ReleaseOnCancel: false,
 		Name:            c.LeaseName,
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(ctx context.Context) {
