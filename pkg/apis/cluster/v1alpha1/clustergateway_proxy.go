@@ -63,8 +63,10 @@ var proxyMethods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OP
 // +k8s:openapi-gen=false
 type ClusterGatewayProxy struct {
 	// Parent is the storage of the parent ClusterGateway resource, used to
-	// resolve the target cluster for a proxy request.
-	Parent registryrest.Getter
+	// resolve the target cluster and its credential for a proxy request.
+	// Reads served to API clients carry no credential, so the proxy resolves
+	// it in process instead of going through the REST Getter.
+	Parent credentialResolver
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -105,11 +107,10 @@ func (c *ClusterGatewayProxy) Connect(ctx context.Context, id string, options ru
 	if c.Parent == nil {
 		return nil, fmt.Errorf("no parent storage found")
 	}
-	parentObj, err := c.Parent.Get(ctx, id, &metav1.GetOptions{})
+	clusterGateway, err := c.Parent.getWithCredential(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("no such cluster %v", id)
 	}
-	clusterGateway := parentObj.(*ClusterGateway)
 
 	reqInfo, _ := request.RequestInfoFrom(ctx)
 	factory := request.RequestInfoFactory{

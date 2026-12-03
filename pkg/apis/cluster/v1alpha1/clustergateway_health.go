@@ -77,7 +77,7 @@ func (in *ClusterGatewayHealth) Update(ctx context.Context, name string, objInfo
 	if err != nil {
 		return nil, false, err
 	}
-	clusterGateway, err := convertFromSecret(updated)
+	clusterGateway, err := convertFromSecret(updated, false)
 	if err != nil {
 		return nil, false, err
 	}
