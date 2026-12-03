@@ -46,7 +46,33 @@ const (
 	AnnotationKeyClusterGatewayStatusHealthyReason = "status.cluster.core.oam.dev/healthy-reason"
 )
 
+// credentialResolver resolves a ClusterGateway together with the credential
+// used to reach the managed cluster. The method is unexported so that only
+// in-process callers (the proxy subresource) can obtain credential material;
+// it is never registered as a REST handler.
+type credentialResolver interface {
+	getWithCredential(ctx context.Context, name string) (*ClusterGateway, error)
+}
+
+var _ credentialResolver = &ClusterGateway{}
+
+// Get serves reads of the ClusterGateway resource. The returned object carries
+// the credential type only, never the token, certificate or private key.
 func (in *ClusterGateway) Get(ctx context.Context, name string, _ *metav1.GetOptions) (runtime.Object, error) {
+	gw, err := in.get(ctx, name, false)
+	if err != nil {
+		return nil, err
+	}
+	return gw, nil
+}
+
+// getWithCredential returns the ClusterGateway including its credential. It
+// must not be used to build a response for an API client.
+func (in *ClusterGateway) getWithCredential(ctx context.Context, name string) (*ClusterGateway, error) {
+	return in.get(ctx, name, true)
+}
+
+func (in *ClusterGateway) get(ctx context.Context, name string, withCredential bool) (*ClusterGateway, error) {
 	if singleton.GetSecretControl() == nil {
 		return nil, fmt.Errorf("loopback secret client are not inited")
 	}
@@ -63,12 +89,12 @@ func (in *ClusterGateway) Get(ctx context.Context, name string, _ *metav1.GetOpt
 		}
 		managedCluster, err := singleton.GetClusterControl().Get(ctx, name)
 		if err != nil {
-			return convertFromSecret(clusterSecret)
+			return convertFromSecret(clusterSecret, withCredential)
 		}
-		return convertFromManagedClusterAndSecret(managedCluster, clusterSecret)
+		return convertFromManagedClusterAndSecret(managedCluster, clusterSecret, withCredential)
 	}
 
-	return convertFromSecret(clusterSecret)
+	return convertFromSecret(clusterSecret, withCredential)
 }
 
 func (in *ClusterGateway) List(ctx context.Context, opt *internalversion.ListOptions) (runtime.Object, error) {
@@ -96,14 +122,14 @@ func (in *ClusterGateway) List(ctx context.Context, opt *internalversion.ListOpt
 
 		for _, secret := range clusterSecrets {
 			if cluster, ok := clustersByName[secret.Name]; ok {
-				gw, err := convertFromManagedClusterAndSecret(cluster, secret)
+				gw, err := convertFromManagedClusterAndSecret(cluster, secret, false)
 				if err != nil {
 					klog.Warningf("skipping %v: failed converting clustergateway resource", secret.Name)
 					continue
 				}
 				list.Items = append(list.Items, *gw)
 			} else {
-				gw, err := convertFromSecret(secret)
+				gw, err := convertFromSecret(secret, false)
 				if err != nil {
 					klog.Warningf("skipping %v: failed converting clustergateway resource", secret.Name)
 					continue
@@ -115,7 +141,7 @@ func (in *ClusterGateway) List(ctx context.Context, opt *internalversion.ListOpt
 	}
 
 	for _, secret := range clusterSecrets {
-		gw, err := convertFromSecret(secret)
+		gw, err := convertFromSecret(secret, false)
 		if err != nil {
 			klog.Errorf("failed converting secret to gateway: %v", err)
 			continue
@@ -136,20 +162,23 @@ func (in *ClusterGateway) ConvertToTable(ctx context.Context, object runtime.Obj
 	}
 }
 
-func convertFromSecret(clusterSecret *v1.Secret) (*ClusterGateway, error) {
+// convertFromSecret builds a ClusterGateway from its backing secret. With
+// withCredential false the result carries the credential type only, which is
+// the form that is safe to serve to API clients.
+func convertFromSecret(clusterSecret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
 	caData, endpoint, err := getEndpointFromSecret(clusterSecret)
 	if err != nil {
 		return nil, err
 	}
-	return convert(caData, endpoint, caData == nil, clusterSecret)
+	return convert(caData, endpoint, caData == nil, clusterSecret, withCredential)
 }
 
-func convertFromManagedClusterAndSecret(managedCluster *clusterv1.ManagedCluster, clusterSecret *v1.Secret) (*ClusterGateway, error) {
+func convertFromManagedClusterAndSecret(managedCluster *clusterv1.ManagedCluster, clusterSecret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
 	caData, endpoint, err := getEndpointFromManagedCluster(managedCluster)
 	if err != nil {
 		return nil, err
 	}
-	return convert(caData, endpoint, false, clusterSecret)
+	return convert(caData, endpoint, false, clusterSecret, withCredential)
 }
 
 func getEndpointFromManagedCluster(managedCluster *clusterv1.ManagedCluster) ([]byte, string, error) {
@@ -176,7 +205,7 @@ func getEndpointFromSecret(secret *v1.Secret) ([]byte, string, error) {
 	return caData, endpointStr, nil
 }
 
-func convert(caData []byte, apiServerEndpoint string, insecure bool, secret *v1.Secret) (*ClusterGateway, error) {
+func convert(caData []byte, apiServerEndpoint string, insecure bool, secret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
 	c := &ClusterGateway{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              secret.Name,
@@ -236,33 +265,11 @@ func convert(caData []byte, apiServerEndpoint string, insecure bool, secret *v1.
 			Resource: config.MetaApiResourceName,
 		}, secret.Name)
 	}
-	switch CredentialType(credentialType) {
-	case CredentialTypeX509Certificate:
-		c.Spec.Access.Credential = &ClusterAccessCredential{
-			Type: CredentialTypeX509Certificate,
-			X509: &X509{
-				Certificate: secret.Data[v1.TLSCertKey],
-				PrivateKey:  secret.Data[v1.TLSPrivateKeyKey],
-			},
-		}
-
-	case CredentialTypeServiceAccountToken:
-		c.Spec.Access.Credential = &ClusterAccessCredential{
-			Type:                CredentialTypeServiceAccountToken,
-			ServiceAccountToken: string(secret.Data[v1.ServiceAccountTokenKey]),
-		}
-
-	case CredentialTypeDynamic:
-		credential, err := buildCredentialFromExecConfig(secret)
-		if err != nil {
-			return nil, fmt.Errorf("failed to issue credential from external command: %s", err)
-		}
-
-		c.Spec.Access.Credential = credential
-
-	default:
-		return nil, fmt.Errorf("unrecognized secret credential type %v", credentialType)
+	credential, err := buildCredential(CredentialType(credentialType), secret, withCredential)
+	if err != nil {
+		return nil, err
 	}
+	c.Spec.Access.Credential = credential
 
 	if utilfeature.DefaultMutableFeatureGate.Enabled(featuregates.HealthinessCheck) {
 		if healthyRaw, ok := secret.Annotations[AnnotationKeyClusterGatewayStatusHealthy]; ok {
@@ -290,6 +297,44 @@ func convert(caData []byte, apiServerEndpoint string, insecure bool, secret *v1.
 	}
 
 	return c, nil
+}
+
+// buildCredential reads the credential of the given type from the secret.
+// With withCredential false it returns the type only: no secret data is copied
+// and, for the Dynamic type, the external command is not run.
+func buildCredential(credentialType CredentialType, secret *v1.Secret, withCredential bool) (*ClusterAccessCredential, error) {
+	switch credentialType {
+	case CredentialTypeX509Certificate, CredentialTypeServiceAccountToken, CredentialTypeDynamic:
+	default:
+		return nil, fmt.Errorf("unrecognized secret credential type %v", credentialType)
+	}
+	if !withCredential {
+		return &ClusterAccessCredential{Type: credentialType}, nil
+	}
+
+	switch credentialType {
+	case CredentialTypeX509Certificate:
+		return &ClusterAccessCredential{
+			Type: CredentialTypeX509Certificate,
+			X509: &X509{
+				Certificate: secret.Data[v1.TLSCertKey],
+				PrivateKey:  secret.Data[v1.TLSPrivateKeyKey],
+			},
+		}, nil
+
+	case CredentialTypeServiceAccountToken:
+		return &ClusterAccessCredential{
+			Type:                CredentialTypeServiceAccountToken,
+			ServiceAccountToken: string(secret.Data[v1.ServiceAccountTokenKey]),
+		}, nil
+
+	default: // CredentialTypeDynamic
+		credential, err := buildCredentialFromExecConfig(secret)
+		if err != nil {
+			return nil, fmt.Errorf("failed to issue credential from external command: %s", err)
+		}
+		return credential, nil
+	}
 }
 
 func buildCredentialFromExecConfig(secret *v1.Secret) (*ClusterAccessCredential, error) {
