@@ -1,16 +1,25 @@
 package v1alpha1
 
 import (
-	"testing"
-
-	"github.com/stretchr/testify/require"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 )
 
-func TestGeneratedContract(t *testing.T) {
-	require.Equal(t, "credentialprovider.cluster.core.oam.dev.v1alpha1.CredentialProvider",
-		CredentialProvider_ServiceDesc.ServiceName)
-	require.Len(t, CredentialProvider_ServiceDesc.Methods, 2)
-	c := &Credential{Value: &Credential_Token{Token: "t"}}
-	require.Equal(t, "t", c.GetToken())
-	require.Equal(t, int32(4), int32(Phase_PHASE_UNAVAILABLE))
-}
+var _ = Describe("Generated contract", func() {
+	It("names the service", func() {
+		Expect(CredentialProvider_ServiceDesc.ServiceName).To(Equal("credentialprovider.cluster.core.oam.dev.v1alpha1.CredentialProvider"))
+	})
+
+	It("has two methods", func() {
+		Expect(CredentialProvider_ServiceDesc.Methods).To(HaveLen(2))
+	})
+
+	It("exposes the token oneof getter", func() {
+		c := &Credential{Value: &Credential_Token{Token: "t"}}
+		Expect(c.GetToken()).To(Equal("t"))
+	})
+
+	It("numbers PHASE_UNAVAILABLE as 4", func() {
+		Expect(int32(Phase_PHASE_UNAVAILABLE)).To(Equal(int32(4)))
+	})
+})
