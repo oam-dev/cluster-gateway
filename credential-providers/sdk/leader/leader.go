@@ -3,6 +3,7 @@ package leader
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -33,6 +34,9 @@ type Config struct {
 // Run blocks until ctx ends. After losing the Lease it tries to acquire it again.
 // It releases the Lease when ctx ends.
 func Run(ctx context.Context, c Config) error {
+	if c.LeaseDuration < time.Second {
+		return fmt.Errorf("leaseDuration %s is shorter than 1s: client-go stores the lease in whole seconds, so a shorter lease lets two instances lead", c.LeaseDuration)
+	}
 	for ctx.Err() == nil {
 		if err := runOnce(ctx, c); err != nil {
 			return err

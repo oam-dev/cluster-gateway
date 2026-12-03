@@ -147,4 +147,14 @@ var _ = Describe("Run", func() {
 		go func() { done <- Run(context.Background(), c) }()
 		Eventually(done, time.Second).Should(Receive(HaveOccurred()))
 	})
+
+	It("rejects a lease shorter than one second without touching the API", func() {
+		c := config(client, "a", r)
+		c.LeaseDuration = 600 * time.Millisecond
+		done := make(chan error, 1)
+		go func() { done <- Run(context.Background(), c) }()
+		Eventually(done, time.Second).Should(Receive(MatchError(ContainSubstring("whole seconds"))))
+		Expect(r.list()).To(BeEmpty())
+		Expect(client.Actions()).To(BeEmpty())
+	})
 })
