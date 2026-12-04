@@ -197,6 +197,36 @@ var _ = Describe("NewFromFiles", func() {
 			Expect(buf.String()).NotTo(ContainSubstring("PRIVATE KEY"))
 			Expect(buf.String()).NotTo(ContainSubstring(string(bad.key)))
 		})
+
+		Context("with the warnings captured", func() {
+			var buf *syncBuffer
+			warnings := func() int { return strings.Count(buf.String(), "serving certificate reload failed") }
+
+			BeforeEach(func() {
+				buf = &syncBuffer{}
+				prev := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(buf, nil)))
+				DeferCleanup(func() { slog.SetDefault(prev) })
+			})
+
+			It("warns once when a file cannot be read", func() {
+				Expect(os.Remove(certFile)).To(Succeed())
+				Eventually(warnings, 2*poll, poll/4).Should(Equal(1))
+				Consistently(warnings, 5*poll, poll).Should(Equal(1))
+			})
+
+			It("warns again when a bad set returns after a good reload", func() {
+				bad := newPEMSet()
+				bad.key = newPEMSet().key
+				publish(bad)
+				Eventually(warnings, 2*poll, poll/4).Should(Equal(1))
+				publish(newPEMSet())
+				Eventually(changes.Load, 2*poll, poll/4).Should(BeEquivalentTo(1))
+				publish(bad)
+				Eventually(warnings, 2*poll, poll/4).Should(Equal(2))
+				Consistently(warnings, 5*poll, poll).Should(Equal(2))
+			})
+		})
 	})
 
 	It("fails when a file is missing", func() {

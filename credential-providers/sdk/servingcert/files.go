@@ -82,20 +82,26 @@ func (s *fromFiles) CAPEM() []byte {
 func (s *fromFiles) Run(ctx context.Context, onChange func()) error {
 	t := time.NewTicker(s.interval)
 	defer t.Stop()
-	var lastFailed [3][sha256.Size]byte
+	// lastWarned is the failure last warned about: the content read plus the error text, which
+	// tells read failures apart when there is no content hash. A good load resets it.
+	lastWarned := ""
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-t.C:
-			// A bad or partial set on disk is retried on the next tick; warn once per content.
+			// A bad or partial set on disk is retried on the next tick; warn once per failure.
 			sums, changed, err := s.load()
-			switch {
-			case err != nil && sums != lastFailed:
-				lastFailed = sums
+			if err == nil {
+				lastWarned = ""
+				if changed {
+					onChange()
+				}
+				continue
+			}
+			if failure := fmt.Sprintf("%x %s", sums, err); failure != lastWarned {
+				lastWarned = failure
 				slog.Warn("serving certificate reload failed", "error", err)
-			case changed:
-				onChange()
 			}
 		}
 	}
