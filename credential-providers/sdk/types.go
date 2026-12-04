@@ -23,7 +23,10 @@ type Authorizer interface {
 	Authorize(ctx context.Context, req AuthorizeRequest) error
 }
 
-// HealthChecker is optionally implemented by a Provider to report readiness.
+// HealthChecker is optionally implemented by a Provider to report readiness. The leader calls
+// Check at the start of its term and then every Options.HealthCheckInterval. Check must return
+// within that interval and honour ctx, whose deadline is the interval: a Check that has not
+// returned by then counts as failed, and its late result is ignored.
 type HealthChecker interface {
 	Check(ctx context.Context) error
 }

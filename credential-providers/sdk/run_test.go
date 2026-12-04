@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -99,6 +100,24 @@ func (in *instance) stop() {
 	GinkgoHelper()
 	in.cancel()
 	Expect(in.wait(10 * time.Second)).To(Succeed())
+}
+
+// syncBuffer is a bytes.Buffer safe to write from Run's goroutines while a spec reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newRunClient() *fake.Clientset {
@@ -322,6 +341,45 @@ var _ = Describe("Run", func() {
 		Consistently(health, 300*time.Millisecond).Should(HaveEach(notServing))
 		_, err = getCredential(conn)
 		Expect(status.Code(err)).To(Equal(codes.Unavailable))
+	})
+
+	Context("when Check does not return", func() {
+		var release chan struct{}
+
+		BeforeEach(func() {
+			release = make(chan struct{})
+			// Registered before startRun, so it runs after Run has returned: Run must not wait for Check.
+			DeferCleanup(func() { close(release) })
+		})
+
+		It("counts a Check that blocks forever as failed after one interval and still shuts down", func() {
+			var logs syncBuffer
+			o := runOptions(client, "a")
+			o.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			in := startRun(&runProvider{check: func(context.Context) error {
+				<-release // ignores ctx on purpose
+				return nil
+			}}, o)
+
+			Eventually(registrationData(client)).ShouldNot(BeNil())
+			Eventually(logs.String).WithTimeout(o.HealthCheckInterval + time.Second).Should(ContainSubstring("health check timed out"))
+			Expect(healthOf(dial(in.healthLis, insecure.NewCredentials()))()).To(HaveEach(notServing))
+			// The term went on past the hung Check: this pod leads and answers.
+			cred, err := getCredential(dial(in.lis, tlsCreds(registeredCA(client)())))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cred.GetToken()).To(Equal(testToken))
+		})
+
+		It("recovers to SERVING when a Check after the hung one passes", func() {
+			var calls atomic.Int32
+			in := startRun(&runProvider{check: func(context.Context) error {
+				if calls.Add(1) == 1 {
+					<-release
+				}
+				return nil
+			}}, runOptions(client, "a"))
+			Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		})
 	})
 
 	It("serves, registers and answers once leading", func() {

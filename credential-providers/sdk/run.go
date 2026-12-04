@@ -125,17 +125,6 @@ func Run(ctx context.Context, p Provider, o Options) error {
 			}
 		}
 	}
-	healthy := func(ctx context.Context) bool {
-		hc, ok := p.(HealthChecker)
-		if !ok {
-			return true
-		}
-		if err := hc.Check(ctx); err != nil {
-			o.Logger.Warn("provider health check failed", "error", err)
-			return false
-		}
-		return true
-	}
 	caChanged := make(chan struct{}, 1)
 
 	g, gctx := errgroup.WithContext(ctx)
@@ -186,15 +175,29 @@ func Run(ctx context.Context, p Provider, o Options) error {
 						f()
 					}
 				}
-				// check runs Check without waiting past the end of the term; ok is false once it ended.
+				// check runs Check for at most HealthCheckInterval and never past the end of the term;
+				// ok is false once the term ended. A late result is dropped with its channel.
 				check := func() (passed, ok bool) {
-					result := make(chan bool, 1)
-					go func() { result <- healthy(lctx) }()
+					hc, isChecker := p.(HealthChecker)
+					if !isChecker {
+						return true, true
+					}
+					cctx, cancel := context.WithTimeout(lctx, o.HealthCheckInterval)
+					defer cancel()
+					result := make(chan error, 1)
+					go func() { result <- hc.Check(cctx) }()
 					select {
-					case passed := <-result:
-						return passed, true
-					case <-lctx.Done():
-						return false, false
+					case err := <-result:
+						if err != nil {
+							o.Logger.Warn("provider health check failed", "error", err)
+						}
+						return err == nil, true
+					case <-cctx.Done():
+						if lctx.Err() != nil {
+							return false, false
+						}
+						o.Logger.Warn("health check timed out", "timeout", o.HealthCheckInterval)
+						return false, true
 					}
 				}
 
