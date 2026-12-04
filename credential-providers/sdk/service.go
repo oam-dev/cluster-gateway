@@ -46,20 +46,20 @@ func newService(c serviceConfig) *service {
 		clock:     c.Clock,
 		log:       c.Logger,
 		creds: cache.NewCredentials[Credential](c.Clock, cache.Classifier{
-			IsUnavailable: IsUnavailable,
+			// Matches toStatus: every error not marked InvalidConfig or PermissionDenied is Unavailable.
+			IsUnavailable: func(err error) bool { return !IsInvalidConfig(err) && !IsPermissionDenied(err) },
 			IsDenied:      IsPermissionDenied,
 		}),
 		descs: cache.NewDescriptions[ClusterDescription](c.Clock),
 	}
 }
 
-// setLeading switches serving on or off; losing leadership also clears both caches.
+// setLeading switches serving on or off and clears both caches on every transition, so an entry
+// stored by a fetch still running when leadership was lost is never served in a later term.
 func (s *service) setLeading(leading bool) {
 	s.leading.Store(leading)
-	if !leading {
-		s.creds.Clear()
-		s.descs.Clear()
-	}
+	s.creds.Clear()
+	s.descs.Clear()
 }
 
 func (s *service) GetCredential(ctx context.Context, r *v1alpha1.CredentialRequest) (_ *v1alpha1.Credential, err error) {

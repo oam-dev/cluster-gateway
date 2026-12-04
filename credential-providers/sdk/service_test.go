@@ -268,6 +268,68 @@ var _ = Describe("Service", func() {
 		Expect(provider.getCalls).To(Equal(2))
 	})
 
+	It("does not serve a credential stored by a fetch that was running when leadership was lost", func() {
+		entered, release := make(chan struct{}), make(chan struct{})
+		good := provider.getCredential
+		provider.getCredential = func(c context.Context, r CredentialRequest) (Credential, error) {
+			close(entered)
+			<-release
+			return good(c, r)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.GetCredential(ctx, credReq())
+			done <- err
+		}()
+		Eventually(entered).Should(BeClosed())
+		svc.setLeading(false)
+		close(release)
+		Eventually(done).Should(Receive(Not(HaveOccurred())))
+
+		provider.getCredential = good
+		svc.setLeading(true)
+		_, err := svc.GetCredential(ctx, credReq())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(provider.getCalls).To(Equal(2))
+	})
+
+	Context("when the cached credential is past half its life", func() {
+		BeforeEach(func() {
+			_, err := svc.GetCredential(ctx, credReq())
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		failWith := func(provErr error) {
+			provider.getCredential = func(context.Context, CredentialRequest) (Credential, error) {
+				return Credential{}, provErr
+			}
+		}
+
+		It("serves it when a plain error arrives with more than 30s left", func() {
+			clk.Step(31 * time.Minute)
+			failWith(errors.New("boom"))
+			c, err := svc.GetCredential(ctx, credReq())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(c.GetToken()).To(Equal(testToken))
+			Expect(provider.getCalls).To(Equal(2))
+		})
+
+		It("returns Unavailable for a plain error with less than 30s left", func() {
+			clk.Step(time.Hour - 20*time.Second)
+			failWith(errors.New("boom"))
+			_, err := svc.GetCredential(ctx, credReq())
+			expectCode(err, codes.Unavailable)
+			Expect(status.Convert(err).Message()).To(Equal("boom"))
+		})
+
+		It("does not serve it for InvalidConfig", func() {
+			clk.Step(31 * time.Minute)
+			failWith(InvalidConfig(errors.New("bad role")))
+			_, err := svc.GetCredential(ctx, credReq())
+			expectCode(err, codes.InvalidArgument)
+		})
+	})
+
 	It("logs the request ID and cluster but not the token or config values", func() {
 		_, err := svc.GetCredential(ctx, credReq())
 		Expect(err).NotTo(HaveOccurred())
