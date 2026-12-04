@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"log"
 	"log/slog"
 	"net"
 	"slices"
@@ -99,10 +100,20 @@ func Describe(f Factory) bool {
 
 		ginkgo.BeforeEach(func() {
 			clk = testingclock.NewFakeClock(time.Now())
+			// Capture slog.Default (and so the log package) before the provider is built, so a
+			// provider that keeps slog.Default() from construction logs into the buffer too.
+			logs = &logBuffer{}
+			oldDefault, oldWriter, oldFlags := slog.Default(), log.Writer(), log.Flags()
+			slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			ginkgo.DeferCleanup(func() {
+				slog.SetDefault(oldDefault)
+				// SetDefault with the stock handler does not give the log package its output back.
+				log.SetOutput(oldWriter)
+				log.SetFlags(oldFlags)
+			})
 			h = f(clk)
 			describer, _ = h.Provider.(sdk.Describer)
 			client = newClient()
-			logs = &logBuffer{}
 			lis, healthLis = bufconn.Listen(1<<20), bufconn.Listen(1<<20)
 			health = healthOf(dial(healthLis, insecure.NewCredentials()))
 		})
@@ -255,10 +266,12 @@ func Describe(f Factory) bool {
 			})
 
 			ginkgo.It("KeepsCredentialOutOfLogs", func() {
-				// Provider code logs through slog.Default (and the log package); capture it with the SDK's log.
-				ginkgo.DeferCleanup(slog.SetDefault, slog.Default())
-				slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 				c := mustGet()
+				// Then a failing call: the cloud is down past the stale cutoff of the cached credential.
+				clk.SetTime(c.GetExpiration().AsTime().Add(-29 * time.Second))
+				h.Cloud.MakeUnavailable()
+				_, err := get()
+				Expect(status.Code(err)).To(Equal(codes.Unavailable))
 				Expect(logs.String()).NotTo(BeEmpty(), "the SDK logs every call")
 				for _, secret := range [][]byte{[]byte(c.GetToken()), c.GetClientCertificate().GetKeyPem()} {
 					if len(secret) > 0 {
