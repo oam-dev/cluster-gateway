@@ -13,6 +13,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/clock"
+
+	"github.com/kubevela/cluster-credential-providers/sdk/registration"
 )
 
 // ProtocolVersion is the credential provider protocol version this SDK serves.
@@ -133,6 +135,24 @@ func (o *Options) validate() error {
 	allTLS := o.CertFile != "" && o.KeyFile != "" && o.CAFile != ""
 	if anyTLS && !allTLS {
 		errs = append(errs, errors.New("CertFile, KeyFile and CAFile must be set together"))
+	}
+	for _, k := range []string{
+		registration.KeyEndpoint, registration.KeyCA, registration.KeyProtocolVersions, registration.KeyCapabilities, registration.KeySchema,
+	} {
+		if _, ok := o.ExtraRegistrationData[k]; ok {
+			errs = append(errs, fmt.Errorf("ExtraRegistrationData key %q is reserved", k))
+		}
+	}
+	for _, d := range []struct {
+		field string
+		value time.Duration
+	}{
+		{"HealthCheckInterval", o.HealthCheckInterval}, {"LeaseDuration", o.LeaseDuration},
+		{"RenewDeadline", o.RenewDeadline}, {"RetryPeriod", o.RetryPeriod},
+	} {
+		if d.value <= 0 {
+			errs = append(errs, fmt.Errorf("%s %s must be positive", d.field, d.value))
+		}
 	}
 	if o.LeaseDuration < time.Second {
 		errs = append(errs, fmt.Errorf("LeaseDuration %s is shorter than 1s", o.LeaseDuration))

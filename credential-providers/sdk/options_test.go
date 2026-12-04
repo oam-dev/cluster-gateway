@@ -1,12 +1,15 @@
 package sdk
 
 import (
+	"os"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/spf13/pflag"
 	"k8s.io/utils/clock"
+
+	"github.com/kubevela/cluster-credential-providers/sdk/registration"
 )
 
 var _ = Describe("Options", func() {
@@ -57,11 +60,14 @@ var _ = Describe("Options", func() {
 	})
 
 	DescribeTable("rejects invalid options, naming the field",
-		func(change func(*Options), field string) {
+		func(change func(*Options), fields ...string) {
 			o := valid()
 			change(&o)
 			o.setDefaults()
-			Expect(o.validate()).To(MatchError(ContainSubstring(field)))
+			err := o.validate()
+			for _, f := range fields {
+				Expect(err).To(MatchError(ContainSubstring(f)))
+			}
 		},
 		Entry("empty Name", func(o *Options) { o.Name = "" }, "Name"),
 		Entry("Name not a DNS label", func(o *Options) { o.Name = "AWS_1" }, "Name"),
@@ -71,7 +77,13 @@ var _ = Describe("Options", func() {
 			GinkgoT().Setenv("DEPLOYMENT_NAME", "")
 			o.DeploymentName = ""
 		}, "DeploymentName"),
-		Entry("empty Namespace", func(o *Options) { o.Namespace = "" }, "Namespace"),
+		Entry("empty Namespace", func(o *Options) {
+			// Inside a pod the default fills Namespace from the service account file.
+			if _, err := os.Stat(serviceAccountNamespaceFile); err == nil {
+				Skip("service account namespace file present")
+			}
+			o.Namespace = ""
+		}, "Namespace"),
 		Entry("only CertFile set", func(o *Options) { o.CertFile = "tls.crt" }, "CertFile"),
 		Entry("CertFile and KeyFile without CAFile", func(o *Options) { o.CertFile, o.KeyFile = "tls.crt", "tls.key" }, "CAFile"),
 		Entry("renew deadline equal to lease duration", func(o *Options) {
@@ -80,6 +92,13 @@ var _ = Describe("Options", func() {
 		Entry("lease shorter than a second", func(o *Options) {
 			o.LeaseDuration, o.RenewDeadline, o.RetryPeriod = 500*time.Millisecond, 200*time.Millisecond, 50*time.Millisecond
 		}, "LeaseDuration"),
+		Entry("negative HealthCheckInterval", func(o *Options) { o.HealthCheckInterval = -time.Second }, "HealthCheckInterval"),
+		Entry("negative LeaseDuration", func(o *Options) { o.LeaseDuration = -time.Second }, "LeaseDuration"),
+		Entry("negative RenewDeadline", func(o *Options) { o.RenewDeadline = -time.Second }, "RenewDeadline"),
+		Entry("negative RetryPeriod", func(o *Options) { o.RetryPeriod = -time.Second }, "RetryPeriod"),
+		Entry("reserved ExtraRegistrationData key", func(o *Options) {
+			o.ExtraRegistrationData = map[string]string{"region": "eu-west-1", registration.KeyCA: "x"}
+		}, "ExtraRegistrationData", registration.KeyCA),
 	)
 
 	It("binds exactly the documented flags", func() {

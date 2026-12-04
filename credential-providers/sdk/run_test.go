@@ -260,6 +260,70 @@ var _ = Describe("Run", func() {
 		Expect(err).To(MatchError(context.DeadlineExceeded), "nobody accepts on the listener")
 	})
 
+	It("returns an error before listening on a reserved registration key", func() {
+		o := runOptions(client, "a")
+		o.ExtraRegistrationData = map[string]string{registration.KeyEndpoint: "elsewhere:443"}
+		lis := bufconn.Listen(1 << 10)
+		o.Listener, o.HealthListener = lis, bufconn.Listen(1<<10)
+		runCtx, stopRun := context.WithTimeout(context.Background(), 2*time.Second) // bounds a regression
+		defer stopRun()
+		Expect(Run(runCtx, &runProvider{}, o)).To(MatchError(ContainSubstring("ExtraRegistrationData")))
+		Expect(client.Actions()).To(BeEmpty())
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, err := lis.DialContext(ctx)
+		Expect(err).To(MatchError(context.DeadlineExceeded), "nobody accepts on the listener")
+	})
+
+	It("stops serving at once on Lease loss while Check is blocked", func() {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		checkReturned := make(chan struct{})
+		p := &runProvider{check: func(context.Context) error {
+			if calls.Add(1) == 2 {
+				defer close(checkReturned)
+				<-release // ignores ctx on purpose
+			}
+			return nil
+		}}
+		var failUpdates atomic.Bool
+		client.PrependReactor("update", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failUpdates.Load() {
+				return true, nil, errors.New("lease update refused")
+			}
+			return false, nil, nil
+		})
+
+		o := runOptions(client, "a")
+		in := startRun(p, o)
+		// Runs before the instance stops (LIFO): lets the Lease release succeed and frees the Check.
+		DeferCleanup(func() {
+			failUpdates.Store(false)
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+		health := healthOf(dial(in.healthLis, insecure.NewCredentials()))
+		Eventually(health).Should(HaveEach(serving))
+		conn := dial(in.lis, tlsCreds(registeredCA(client)()))
+		Eventually(calls.Load).Should(BeNumerically(">=", 2))
+
+		failUpdates.Store(true)
+		within := o.RenewDeadline + 2*o.RetryPeriod + 300*time.Millisecond
+		Eventually(health).WithTimeout(within).Should(HaveEach(notServing))
+		_, err := getCredential(conn)
+		Expect(status.Code(err)).To(Equal(codes.Unavailable))
+		Expect(checkReturned).NotTo(BeClosed(), "Check is still blocked")
+
+		close(release)
+		Eventually(checkReturned).Should(BeClosed())
+		Consistently(health, 300*time.Millisecond).Should(HaveEach(notServing))
+		_, err = getCredential(conn)
+		Expect(status.Code(err)).To(Equal(codes.Unavailable))
+	})
+
 	It("serves, registers and answers once leading", func() {
 		in := startRun(&runProvider{}, runOptions(client, "a"))
 		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))

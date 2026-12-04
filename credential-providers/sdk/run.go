@@ -159,12 +159,56 @@ func Run(ctx context.Context, p Provider, o Options) error {
 			RenewDeadline: o.RenewDeadline,
 			RetryPeriod:   o.RetryPeriod,
 			OnStarted: func(lctx context.Context) {
+				// The term ends when lctx does: stop serving at once, even while a Check runs.
+				// ended, under mu, keeps a late Check result from turning this term back on.
+				var (
+					mu    sync.Mutex
+					ended bool
+				)
+				endTerm := func() {
+					mu.Lock()
+					defer mu.Unlock()
+					if ended {
+						return
+					}
+					ended = true
+					setServing(false)
+					svc.setLeading(false)
+				}
+				defer context.AfterFunc(lctx, endTerm)()
+				// AfterFunc does not wait for endTerm; end the term here too before returning.
+				defer endTerm()
+				// update runs f unless the term has ended.
+				update := func(f func()) {
+					mu.Lock()
+					defer mu.Unlock()
+					if !ended {
+						f()
+					}
+				}
+				// check runs Check without waiting past the end of the term; ok is false once it ended.
+				check := func() (passed, ok bool) {
+					result := make(chan bool, 1)
+					go func() { result <- healthy(lctx) }()
+					select {
+					case passed := <-result:
+						return passed, true
+					case <-lctx.Done():
+						return false, false
+					}
+				}
+
 				if !register(lctx) {
 					return
 				}
-				passed := healthy(lctx)
-				svc.setLeading(true)
-				setServing(passed)
+				passed, ok := check()
+				if !ok {
+					return
+				}
+				update(func() {
+					svc.setLeading(true)
+					setServing(passed)
+				})
 				t := o.Clock.NewTicker(o.HealthCheckInterval)
 				defer t.Stop()
 				for {
@@ -174,7 +218,11 @@ func Run(ctx context.Context, p Provider, o Options) error {
 					case <-caChanged:
 						register(lctx)
 					case <-t.C():
-						setServing(healthy(lctx))
+						passed, ok := check()
+						if !ok {
+							return
+						}
+						update(func() { setServing(passed) })
 					}
 				}
 			},
