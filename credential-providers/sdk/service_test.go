@@ -205,6 +205,21 @@ var _ = Describe("Service", func() {
 		Expect(provider.getCalls).To(Equal(2))
 	})
 
+	It("keeps the cached credential when Authorize is unavailable", func() {
+		_, err := svc.GetCredential(ctx, credReq())
+		Expect(err).NotTo(HaveOccurred())
+
+		provider.authorize = func(context.Context, AuthorizeRequest) error { return Unavailable(errors.New("allowlist lookup failed")) }
+		_, err = svc.GetCredential(ctx, credReq())
+		expectCode(err, codes.Unavailable)
+
+		provider.authorize = nil
+		c, err := svc.GetCredential(ctx, credReq())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.GetToken()).To(Equal(testToken))
+		Expect(provider.getCalls).To(Equal(1), "served from the cache")
+	})
+
 	It("maps a panic in Authorize to Unavailable", func() {
 		provider.authorize = func(context.Context, AuthorizeRequest) error { panic("authorize exploded") }
 		_, err := svc.GetCredential(ctx, credReq())
