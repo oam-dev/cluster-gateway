@@ -570,7 +570,7 @@ const file_credentialprovider_v1alpha1_credentialprovider_proto_rawDesc = "" +
 	"\x11PHASE_UNAVAILABLE\x10\x042\xcd\x02\n" +
 	"\x12CredentialProvider\x12\x92\x01\n" +
 	"\rGetCredential\x12C.credentialprovider.cluster.core.oam.dev.v1alpha1.CredentialRequest\x1a<.credentialprovider.cluster.core.oam.dev.v1alpha1.Credential\x12\xa1\x01\n" +
-	"\x0fDescribeCluster\x12H.credentialprovider.cluster.core.oam.dev.v1alpha1.DescribeClusterRequest\x1aD.credentialprovider.cluster.core.oam.dev.v1alpha1.ClusterDescriptionBHZFgithub.com/kubevela/cluster-credential-providers/api/v1alpha1;v1alpha1b\x06proto3"
+	"\x0fDescribeCluster\x12H.credentialprovider.cluster.core.oam.dev.v1alpha1.DescribeClusterRequest\x1aD.credentialprovider.cluster.core.oam.dev.v1alpha1.ClusterDescriptionBOZMgithub.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1;v1alpha1b\x06proto3"
 
 var (
 	file_credentialprovider_v1alpha1_credentialprovider_proto_rawDescOnce sync.Once

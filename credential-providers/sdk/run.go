@@ -17,12 +17,12 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
-	"github.com/kubevela/cluster-credential-providers/api/v1alpha1"
-	"github.com/kubevela/cluster-credential-providers/sdk/auth"
-	"github.com/kubevela/cluster-credential-providers/sdk/leader"
-	"github.com/kubevela/cluster-credential-providers/sdk/registration"
-	"github.com/kubevela/cluster-credential-providers/sdk/schema"
-	"github.com/kubevela/cluster-credential-providers/sdk/servingcert"
+	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/auth"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/leader"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/schema"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/servingcert"
 )
 
 // certPollInterval is how often certificate files are re-read. Specs shorten it.

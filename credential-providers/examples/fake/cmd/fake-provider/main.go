@@ -11,8 +11,8 @@ import (
 	"github.com/spf13/pflag"
 	"k8s.io/utils/clock"
 
-	"github.com/kubevela/cluster-credential-providers/examples/fake"
-	"github.com/kubevela/cluster-credential-providers/sdk"
+	"github.com/oam-dev/cluster-gateway/credential-providers/examples/fake"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk"
 )
 
 func main() {

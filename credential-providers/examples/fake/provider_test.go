@@ -8,8 +8,8 @@ import (
 	. "github.com/onsi/gomega"
 	testingclock "k8s.io/utils/clock/testing"
 
-	"github.com/kubevela/cluster-credential-providers/examples/fake"
-	"github.com/kubevela/cluster-credential-providers/sdk"
+	"github.com/oam-dev/cluster-gateway/credential-providers/examples/fake"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk"
 )
 
 var _ = Describe("fake provider", func() {

@@ -14,7 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/clock"
 
-	"github.com/kubevela/cluster-credential-providers/sdk/registration"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
 )
 
 // ProtocolVersion is the credential provider protocol version this SDK serves.

@@ -10,7 +10,7 @@ import (
 	"github.com/spf13/pflag"
 	"k8s.io/utils/clock"
 
-	"github.com/kubevela/cluster-credential-providers/sdk/registration"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
 )
 
 var _ = Describe("Options", func() {

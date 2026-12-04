@@ -8,7 +8,7 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-const sdkPath = "github.com/kubevela/cluster-credential-providers/sdk"
+const sdkPath = "github.com/oam-dev/cluster-gateway/credential-providers/sdk"
 
 func goList(args ...string) []string {
 	GinkgoHelper()

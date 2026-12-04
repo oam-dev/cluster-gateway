@@ -5,7 +5,7 @@ package conformance
 import (
 	"k8s.io/utils/clock"
 
-	"github.com/kubevela/cluster-credential-providers/sdk"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk"
 )
 
 // FakeCloud is the provider's cloud, controlled by the specs. Refuse and MakeUnavailable may

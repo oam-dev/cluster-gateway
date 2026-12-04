@@ -12,10 +12,10 @@ import (
 	"google.golang.org/grpc/status"
 	"k8s.io/utils/clock"
 
-	"github.com/kubevela/cluster-credential-providers/api/v1alpha1"
-	"github.com/kubevela/cluster-credential-providers/sdk/auth"
-	"github.com/kubevela/cluster-credential-providers/sdk/cache"
-	"github.com/kubevela/cluster-credential-providers/sdk/schema"
+	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/auth"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/cache"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/schema"
 )
 
 type serviceConfig struct {

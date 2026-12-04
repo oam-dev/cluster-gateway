@@ -38,12 +38,12 @@ import (
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 
-	"github.com/kubevela/cluster-credential-providers/api/v1alpha1"
-	"github.com/kubevela/cluster-credential-providers/sdk"
-	"github.com/kubevela/cluster-credential-providers/sdk/auth"
-	"github.com/kubevela/cluster-credential-providers/sdk/cache"
-	"github.com/kubevela/cluster-credential-providers/sdk/leader"
-	"github.com/kubevela/cluster-credential-providers/sdk/registration"
+	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/auth"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/cache"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/leader"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
 )
 
 const (

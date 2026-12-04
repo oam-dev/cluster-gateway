@@ -5,7 +5,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/kubevela/cluster-credential-providers/api/v1alpha1"
+	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
 )
 
 var phaseToProto = map[Phase]v1alpha1.Phase{

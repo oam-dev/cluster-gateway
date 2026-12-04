@@ -1,4 +1,4 @@
-module github.com/kubevela/cluster-credential-providers
+module github.com/oam-dev/cluster-gateway/credential-providers
 
 go 1.27.1
 

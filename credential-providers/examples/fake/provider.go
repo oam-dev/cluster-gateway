@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/kubevela/cluster-credential-providers/sdk"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk"
 )
 
 // Schema is the provider-config the fake provider accepts.

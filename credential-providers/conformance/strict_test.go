@@ -8,9 +8,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	"k8s.io/utils/clock"
 
-	"github.com/kubevela/cluster-credential-providers/conformance"
-	"github.com/kubevela/cluster-credential-providers/examples/fake"
-	"github.com/kubevela/cluster-credential-providers/sdk"
+	"github.com/oam-dev/cluster-gateway/credential-providers/conformance"
+	"github.com/oam-dev/cluster-gateway/credential-providers/examples/fake"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk"
 )
 
 const strictEndpoint = "https://spoke-a.example:6443"

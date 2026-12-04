@@ -3,8 +3,8 @@ package conformance_test
 import (
 	"k8s.io/utils/clock"
 
-	"github.com/kubevela/cluster-credential-providers/conformance"
-	"github.com/kubevela/cluster-credential-providers/examples/fake"
+	"github.com/oam-dev/cluster-gateway/credential-providers/conformance"
+	"github.com/oam-dev/cluster-gateway/credential-providers/examples/fake"
 )
 
 var _ = conformance.Describe(func(clk clock.Clock) conformance.Harness {

@@ -7,7 +7,7 @@ import (
 	. "github.com/onsi/gomega"
 	"google.golang.org/protobuf/types/known/durationpb"
 
-	"github.com/kubevela/cluster-credential-providers/api/v1alpha1"
+	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
 )
 
 var _ = Describe("Convert", func() {

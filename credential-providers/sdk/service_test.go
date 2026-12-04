@@ -20,9 +20,9 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	clocktesting "k8s.io/utils/clock/testing"
 
-	"github.com/kubevela/cluster-credential-providers/api/v1alpha1"
-	"github.com/kubevela/cluster-credential-providers/sdk/auth"
-	"github.com/kubevela/cluster-credential-providers/sdk/schema"
+	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/auth"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/schema"
 )
 
 const (
