@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"log/slog"
 	"net"
 	"slices"
@@ -349,7 +350,23 @@ func newClient() *k8sfake.Clientset {
 		}
 		return true, review, nil
 	})
+	// Last prepended, so it sees every action first: fail the spec on a verb the SDK may not use.
+	client.PrependReactor("*", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		defer ginkgo.GinkgoRecover()
+		if !slices.Contains(allowedActions[a.GetResource().Resource], a.GetVerb()) {
+			ginkgo.Fail(fmt.Sprintf("the SDK may not %s %s", a.GetVerb(), a.GetResource().Resource))
+		}
+		return false, nil, nil
+	})
 	return client
+}
+
+// allowedActions are the only Kubernetes verbs the SDK may use, by resource.
+var allowedActions = map[string][]string{
+	"tokenreviews": {"create"},
+	"secrets":      {"get", "create", "update"},
+	"deployments":  {"get"},
+	"leases":       {"get", "create", "update"},
 }
 
 func registrationSecret(client *k8sfake.Clientset) *corev1.Secret {

@@ -11,11 +11,13 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -145,7 +147,23 @@ func newRunClient() *fake.Clientset {
 		}
 		return true, out, nil
 	})
+	// Last prepended, so it sees every action first.
+	client.PrependReactor("*", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		defer GinkgoRecover()
+		if !slices.Contains(allowedActions[a.GetResource().Resource], a.GetVerb()) {
+			Fail(fmt.Sprintf("the SDK may not %s %s", a.GetVerb(), a.GetResource().Resource))
+		}
+		return false, nil, nil
+	})
 	return client
+}
+
+// allowedActions are the only Kubernetes verbs the SDK may use, by resource.
+var allowedActions = map[string][]string{
+	"tokenreviews": {"create"},
+	"secrets":      {"get", "create", "update"},
+	"deployments":  {"get"},
+	"leases":       {"get", "create", "update"},
 }
 
 func runOptions(client *fake.Clientset, identity string) Options {
