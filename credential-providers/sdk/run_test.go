@@ -1,0 +1,422 @@
+package sdk
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"log/slog"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	appsv1 "k8s.io/api/apps/v1"
+	authnv1 "k8s.io/api/authentication/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+
+	"github.com/kubevela/cluster-credential-providers/api/v1alpha1"
+	"github.com/kubevela/cluster-credential-providers/sdk/registration"
+)
+
+const (
+	runName      = "test"
+	runNamespace = "vela-system"
+	runHost      = "credential-provider-test.vela-system.svc"
+)
+
+var (
+	serving    = healthpb.HealthCheckResponse_SERVING
+	notServing = healthpb.HealthCheckResponse_NOT_SERVING
+)
+
+type runProvider struct {
+	check func(context.Context) error
+}
+
+func (p *runProvider) Schema() []byte { return []byte(testSchema) }
+
+func (p *runProvider) GetCredential(context.Context, CredentialRequest) (Credential, error) {
+	return Credential{Token: testToken, Expiration: time.Now().Add(time.Hour)}, nil
+}
+
+func (p *runProvider) Check(ctx context.Context) error {
+	if p.check == nil {
+		return nil
+	}
+	return p.check(ctx)
+}
+
+type describingRunProvider struct{ runProvider }
+
+func (*describingRunProvider) DescribeCluster(context.Context, DescribeRequest) (ClusterDescription, error) {
+	return ClusterDescription{Phase: PhaseReady}, nil
+}
+
+type badSchemaProvider struct{ runProvider }
+
+func (*badSchemaProvider) Schema() []byte { return []byte(`{"type":`) }
+
+type instance struct {
+	lis, healthLis *bufconn.Listener
+	cancel         context.CancelFunc
+	done           chan error
+	once           sync.Once
+	err            error
+}
+
+// wait waits for Run to return. It is safe to call more than once.
+func (in *instance) wait(timeout time.Duration) error {
+	GinkgoHelper()
+	in.once.Do(func() { Eventually(in.done).WithTimeout(timeout).Should(Receive(&in.err)) })
+	return in.err
+}
+
+func (in *instance) stop() {
+	GinkgoHelper()
+	in.cancel()
+	Expect(in.wait(10 * time.Second)).To(Succeed())
+}
+
+func newRunClient() *fake.Clientset {
+	client := fake.NewClientset(&appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "provider", Namespace: runNamespace, UID: "deployment-uid"},
+	})
+	client.PrependReactor("create", "tokenreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		out := action.(k8stesting.CreateAction).GetObject().(*authnv1.TokenReview).DeepCopy()
+		if out.Spec.Token == "good" {
+			out.Status = authnv1.TokenReviewStatus{
+				Authenticated: true,
+				User:          authnv1.UserInfo{Username: testCaller},
+				Audiences:     []string{testAudience},
+			}
+		}
+		return true, out, nil
+	})
+	return client
+}
+
+func runOptions(client *fake.Clientset, identity string) Options {
+	return Options{
+		Name:                runName,
+		Namespace:           runNamespace,
+		AllowedCaller:       testCaller,
+		DeploymentName:      "provider",
+		Identity:            identity,
+		LeaseDuration:       time.Second,
+		RenewDeadline:       400 * time.Millisecond,
+		RetryPeriod:         100 * time.Millisecond,
+		HealthCheckInterval: 50 * time.Millisecond,
+		KubeClient:          client,
+		Logger:              slog.New(slog.DiscardHandler),
+	}
+}
+
+// startRun starts Run in the background and stops it when the spec ends.
+func startRun(p Provider, o Options) *instance {
+	ctx, cancel := context.WithCancel(context.Background())
+	in := &instance{lis: bufconn.Listen(1 << 20), healthLis: bufconn.Listen(1 << 20), cancel: cancel, done: make(chan error, 1)}
+	o.Listener, o.HealthListener = in.lis, in.healthLis
+	go func() { in.done <- Run(ctx, p, o) }()
+	DeferCleanup(in.stop)
+	return in
+}
+
+func dial(lis *bufconn.Listener, creds credentials.TransportCredentials) *grpc.ClientConn {
+	GinkgoHelper()
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(creds))
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(conn.Close)
+	return conn
+}
+
+// tlsCreds trusts caPEM, or skips verification when caPEM is nil.
+func tlsCreds(caPEM []byte) credentials.TransportCredentials {
+	cfg := &tls.Config{ServerName: runHost, MinVersion: tls.VersionTLS12}
+	if caPEM == nil {
+		cfg.InsecureSkipVerify = true
+	} else {
+		cfg.RootCAs = x509.NewCertPool()
+		Expect(cfg.RootCAs.AppendCertsFromPEM(caPEM)).To(BeTrue())
+	}
+	return credentials.NewTLS(cfg)
+}
+
+// healthOf reports the status for the empty service name and for the CredentialProvider service.
+func healthOf(conn *grpc.ClientConn) func() []healthpb.HealthCheckResponse_ServingStatus {
+	return func() []healthpb.HealthCheckResponse_ServingStatus {
+		var out []healthpb.HealthCheckResponse_ServingStatus
+		for _, svc := range []string{"", v1alpha1.CredentialProvider_ServiceDesc.ServiceName} {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			resp, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{Service: svc})
+			cancel()
+			if err != nil {
+				return []healthpb.HealthCheckResponse_ServingStatus{healthpb.HealthCheckResponse_UNKNOWN}
+			}
+			out = append(out, resp.Status)
+		}
+		return out
+	}
+}
+
+func getCredential(conn *grpc.ClientConn) (*v1alpha1.Credential, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer good")
+	return v1alpha1.NewCredentialProviderClient(conn).GetCredential(ctx, &v1alpha1.CredentialRequest{
+		Cluster: "spoke-1", ConfigJson: []byte(`{"roleArn":"` + testRoleArn + `"}`),
+	})
+}
+
+// registrationData returns the registration Secret's data, or nil while it does not exist.
+func registrationData(client *fake.Clientset) func() map[string][]byte {
+	return func() map[string][]byte {
+		s, err := client.CoreV1().Secrets(runNamespace).Get(context.Background(), registration.SecretName(runName), metav1.GetOptions{})
+		if err != nil {
+			return nil
+		}
+		return s.Data
+	}
+}
+
+func registeredCA(client *fake.Clientset) func() []byte {
+	return func() []byte { return registrationData(client)()[registration.KeyCA] }
+}
+
+func newTestCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
+	GinkgoHelper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: "test-ca"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	Expect(err).NotTo(HaveOccurred())
+	cert, err := x509.ParseCertificate(der)
+	Expect(err).NotTo(HaveOccurred())
+	return cert, key, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func newTestLeaf(ca *x509.Certificate, caKey *ecdsa.PrivateKey) (certPEM, keyPEM []byte) {
+	GinkgoHelper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), DNSNames: []string{runHost},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	Expect(err).NotTo(HaveOccurred())
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	Expect(err).NotTo(HaveOccurred())
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+}
+
+var _ = Describe("Run", func() {
+	var client *fake.Clientset
+
+	BeforeEach(func() {
+		client = newRunClient()
+	})
+
+	It("returns an error before listening when the schema is unusable", func() {
+		o := runOptions(client, "a")
+		lis := bufconn.Listen(1 << 10)
+		o.Listener, o.HealthListener = lis, bufconn.Listen(1<<10)
+		Expect(Run(context.Background(), &badSchemaProvider{}, o)).To(MatchError(ContainSubstring("schema")))
+		Expect(client.Actions()).To(BeEmpty())
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, err := lis.DialContext(ctx)
+		Expect(err).To(MatchError(context.DeadlineExceeded), "nobody accepts on the listener")
+	})
+
+	It("serves, registers and answers once leading", func() {
+		in := startRun(&runProvider{}, runOptions(client, "a"))
+		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+
+		data := registrationData(client)()
+		Expect(data).To(HaveKeyWithValue(registration.KeyCapabilities, []byte("credential")))
+		Expect(data).To(HaveKeyWithValue(registration.KeyEndpoint, []byte(runHost+":8443")))
+		Expect(data).To(HaveKeyWithValue(registration.KeyProtocolVersions, []byte(ProtocolVersion)))
+		Expect(data).To(HaveKeyWithValue(registration.KeySchema, []byte(testSchema)))
+
+		conn := dial(in.lis, tlsCreds(data[registration.KeyCA]))
+		Expect(healthOf(conn)()).To(HaveEach(serving))
+		cred, err := getCredential(conn)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cred.GetToken()).To(Equal(testToken))
+	})
+
+	It("registers the describe capability for a Describer", func() {
+		in := startRun(&describingRunProvider{}, runOptions(client, "a"))
+		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		Expect(registrationData(client)()).To(HaveKeyWithValue(registration.KeyCapabilities, []byte("credential,describe")))
+	})
+
+	It("writes the registration Secret before reporting SERVING", func() {
+		release := make(chan struct{})
+		p := &runProvider{check: func(ctx context.Context) error {
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}}
+		in := startRun(p, runOptions(client, "a"))
+		health := healthOf(dial(in.healthLis, insecure.NewCredentials()))
+
+		Eventually(registrationData(client)).ShouldNot(BeNil())
+		Consistently(health, 300*time.Millisecond).Should(HaveEach(notServing))
+		close(release)
+		Eventually(health).Should(HaveEach(serving))
+	})
+
+	It("serves only gRPC health on the plaintext listener", func() {
+		in := startRun(&runProvider{}, runOptions(client, "a"))
+		conn := dial(in.healthLis, insecure.NewCredentials())
+		Eventually(healthOf(conn)).Should(HaveEach(serving))
+		_, err := getCredential(conn)
+		Expect(status.Code(err)).To(Equal(codes.Unimplemented))
+	})
+
+	It("follows the provider's health check", func() {
+		var failing atomic.Bool
+		p := &runProvider{check: func(context.Context) error {
+			if failing.Load() {
+				return errors.New("cloud API unreachable")
+			}
+			return nil
+		}}
+		in := startRun(p, runOptions(client, "a"))
+		plain := healthOf(dial(in.healthLis, insecure.NewCredentials()))
+		Eventually(plain).Should(HaveEach(serving))
+		conn := dial(in.lis, tlsCreds(registeredCA(client)()))
+		secure := healthOf(conn)
+
+		failing.Store(true)
+		Eventually(plain).Should(HaveEach(notServing))
+		Eventually(secure).Should(HaveEach(notServing))
+		cred, err := getCredential(conn)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cred.GetToken()).To(Equal(testToken))
+
+		failing.Store(false)
+		Eventually(plain).Should(HaveEach(serving))
+		Eventually(secure).Should(HaveEach(serving))
+	})
+
+	It("stays on standby while another identity holds the Lease", func() {
+		now := metav1.NewMicroTime(time.Now())
+		_, err := client.CoordinationV1().Leases(runNamespace).Create(context.Background(), &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Name: "credential-provider-" + runName, Namespace: runNamespace},
+			Spec: coordinationv1.LeaseSpec{
+				HolderIdentity: ptr.To("other"), LeaseDurationSeconds: ptr.To[int32](60),
+				AcquireTime: &now, RenewTime: &now,
+			},
+		}, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		in := startRun(&runProvider{}, runOptions(client, "a"))
+		health := healthOf(dial(in.healthLis, insecure.NewCredentials()))
+		Eventually(health).Should(HaveEach(notServing))
+		Consistently(health, time.Second).Should(HaveEach(notServing))
+		_, err = getCredential(dial(in.lis, tlsCreds(nil)))
+		Expect(status.Code(err)).To(Equal(codes.Unavailable))
+		Expect(registrationData(client)()).To(BeNil())
+	})
+
+	It("fails over to the other instance when the leader stops", func() {
+		a := startRun(&runProvider{}, runOptions(client, "a"))
+		Eventually(healthOf(dial(a.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		caA := registeredCA(client)()
+
+		b := startRun(&runProvider{}, runOptions(client, "b"))
+		bHealth := healthOf(dial(b.healthLis, insecure.NewCredentials()))
+		Eventually(bHealth).Should(HaveEach(notServing))
+
+		a.stop()
+		Eventually(bHealth).WithTimeout(3 * time.Second).Should(HaveEach(serving))
+		caB := registeredCA(client)()
+		Expect(caB).NotTo(Equal(caA))
+		cred, err := getCredential(dial(b.lis, tlsCreds(caB)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cred.GetToken()).To(Equal(testToken))
+	})
+
+	It("reports NOT_SERVING and returns nil when ctx is cancelled", func() {
+		in := startRun(&runProvider{}, runOptions(client, "a"))
+		conn := dial(in.healthLis, insecure.NewCredentials())
+		Eventually(healthOf(conn)).Should(HaveEach(serving))
+
+		watchCtx, stopWatch := context.WithCancel(context.Background())
+		defer stopWatch()
+		watch, err := healthpb.NewHealthClient(conn).Watch(watchCtx, &healthpb.HealthCheckRequest{})
+		Expect(err).NotTo(HaveOccurred())
+		resp, err := watch.Recv()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.Status).To(Equal(serving))
+
+		in.cancel()
+		resp, err = watch.Recv()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.Status).To(Equal(notServing))
+		stopWatch()
+		Expect(in.wait(2 * time.Second)).To(Succeed())
+	})
+
+	It("rewrites the registration when the certificate files change", func() {
+		DeferCleanup(func(d time.Duration) { certPollInterval = d }, certPollInterval)
+		certPollInterval = 50 * time.Millisecond
+
+		dir := GinkgoT().TempDir()
+		ca1, caKey1, ca1PEM := newTestCA()
+		certPEM, keyPEM := newTestLeaf(ca1, caKey1)
+		o := runOptions(client, "a")
+		o.CertFile, o.KeyFile, o.CAFile = filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), filepath.Join(dir, "ca.crt")
+		Expect(os.WriteFile(o.CertFile, certPEM, 0o600)).To(Succeed())
+		Expect(os.WriteFile(o.KeyFile, keyPEM, 0o600)).To(Succeed())
+		Expect(os.WriteFile(o.CAFile, ca1PEM, 0o600)).To(Succeed())
+
+		in := startRun(&runProvider{}, o)
+		Eventually(registeredCA(client)).Should(Equal(ca1PEM))
+		Expect(healthOf(dial(in.lis, tlsCreds(ca1PEM)))()).To(HaveEach(serving))
+
+		_, _, ca2PEM := newTestCA()
+		bundle := append(append([]byte{}, ca1PEM...), ca2PEM...)
+		tmp := filepath.Join(dir, "ca.crt.tmp")
+		Expect(os.WriteFile(tmp, bundle, 0o600)).To(Succeed())
+		Expect(os.Rename(tmp, o.CAFile)).To(Succeed())
+		Eventually(registeredCA(client)).Should(Equal(bundle))
+	})
+})

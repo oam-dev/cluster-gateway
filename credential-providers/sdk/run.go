@@ -1,0 +1,238 @@
+package sdk
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+
+	"github.com/kubevela/cluster-credential-providers/api/v1alpha1"
+	"github.com/kubevela/cluster-credential-providers/sdk/auth"
+	"github.com/kubevela/cluster-credential-providers/sdk/leader"
+	"github.com/kubevela/cluster-credential-providers/sdk/registration"
+	"github.com/kubevela/cluster-credential-providers/sdk/schema"
+	"github.com/kubevela/cluster-credential-providers/sdk/servingcert"
+)
+
+// certPollInterval is how often certificate files are re-read. Specs shorten it.
+var certPollInterval = servingcert.DefaultPollInterval
+
+const shutdownTimeout = 5 * time.Second
+
+// Run serves p until ctx ends. Only the leader of the provider's Lease serves: it writes the
+// registration Secret, then reports SERVING once the provider's health check passes.
+// It returns nil when ctx ends.
+func Run(ctx context.Context, p Provider, o Options) error {
+	o.setDefaults()
+	if err := o.validate(); err != nil {
+		return fmt.Errorf("invalid options: %w", err)
+	}
+	validator, err := schema.Compile(p.Schema())
+	if err != nil {
+		return fmt.Errorf("compile provider schema: %w", err)
+	}
+	if o.KubeClient == nil {
+		cfg, err := rest.InClusterConfig()
+		if err != nil {
+			return fmt.Errorf("in-cluster Kubernetes config: %w", err)
+		}
+		if o.KubeClient, err = kubernetes.NewForConfig(cfg); err != nil {
+			return fmt.Errorf("Kubernetes client: %w", err)
+		}
+	}
+	certs, err := certSource(o)
+	if err != nil {
+		return err
+	}
+
+	svc := newService(serviceConfig{
+		Provider:      p,
+		Authenticator: auth.New(o.KubeClient, auth.Audience(o.Name), o.AllowedCaller),
+		Validator:     validator,
+		Clock:         o.Clock,
+		Logger:        o.Logger,
+	})
+	hs := health.NewServer()
+	setServing := func(serving bool) {
+		st := healthpb.HealthCheckResponse_NOT_SERVING
+		if serving {
+			st = healthpb.HealthCheckResponse_SERVING
+		}
+		hs.SetServingStatus("", st)
+		hs.SetServingStatus(v1alpha1.CredentialProvider_ServiceDesc.ServiceName, st)
+	}
+	setServing(false)
+
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		GetCertificate: certs.GetCertificate,
+		MinVersion:     tls.VersionTLS12,
+	})))
+	v1alpha1.RegisterCredentialProviderServer(server, svc)
+	healthpb.RegisterHealthServer(server, hs)
+	healthServer := grpc.NewServer()
+	healthpb.RegisterHealthServer(healthServer, hs)
+
+	lis, err := listen(o.Listener, o.ListenAddress)
+	if err != nil {
+		return err
+	}
+	healthLis, err := listen(o.HealthListener, o.HealthListenAddress)
+	if err != nil {
+		lis.Close()
+		return err
+	}
+
+	capabilities := []string{"credential"}
+	if _, ok := p.(Describer); ok {
+		capabilities = append(capabilities, "describe")
+	}
+	// register writes the registration Secret, retrying every RetryPeriod until it succeeds or ctx ends.
+	register := func(ctx context.Context) bool {
+		for {
+			err := registration.Write(ctx, o.KubeClient, registration.Registration{
+				ProviderName:     o.Name,
+				Namespace:        o.Namespace,
+				Endpoint:         o.AdvertiseAddress,
+				CAPEM:            certs.CAPEM(),
+				ProtocolVersions: []string{ProtocolVersion},
+				Capabilities:     capabilities,
+				SchemaJSON:       p.Schema(),
+				Extra:            o.ExtraRegistrationData,
+				DeploymentName:   o.DeploymentName,
+			})
+			if err == nil {
+				return true
+			}
+			if ctx.Err() != nil {
+				return false
+			}
+			o.Logger.Error("could not write the registration Secret, retrying", "error", err)
+			select {
+			case <-ctx.Done():
+				return false
+			case <-o.Clock.After(o.RetryPeriod):
+			}
+		}
+	}
+	healthy := func(ctx context.Context) bool {
+		hc, ok := p.(HealthChecker)
+		if !ok {
+			return true
+		}
+		if err := hc.Check(ctx); err != nil {
+			o.Logger.Warn("provider health check failed", "error", err)
+			return false
+		}
+		return true
+	}
+	caChanged := make(chan struct{}, 1)
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return serve(server, lis) })
+	g.Go(func() error { return serve(healthServer, healthLis) })
+	g.Go(func() error {
+		return certs.Run(gctx, func() {
+			select {
+			case caChanged <- struct{}{}:
+			default:
+			}
+		})
+	})
+	g.Go(func() error {
+		return leader.Run(gctx, leader.Config{
+			Client:        o.KubeClient,
+			Namespace:     o.Namespace,
+			LeaseName:     leader.LeaseName(o.Name),
+			Identity:      o.Identity,
+			LeaseDuration: o.LeaseDuration,
+			RenewDeadline: o.RenewDeadline,
+			RetryPeriod:   o.RetryPeriod,
+			OnStarted: func(lctx context.Context) {
+				if !register(lctx) {
+					return
+				}
+				passed := healthy(lctx)
+				svc.setLeading(true)
+				setServing(passed)
+				t := o.Clock.NewTicker(o.HealthCheckInterval)
+				defer t.Stop()
+				for {
+					select {
+					case <-lctx.Done():
+						return
+					case <-caChanged:
+						register(lctx)
+					case <-t.C():
+						setServing(healthy(lctx))
+					}
+				}
+			},
+			OnStopped: func() {
+				setServing(false)
+				svc.setLeading(false)
+			},
+		})
+	})
+	g.Go(func() error {
+		<-gctx.Done()
+		hs.Shutdown() // NOT_SERVING for every service; later updates are ignored
+		stopGracefully(server, healthServer)
+		return nil
+	})
+	return g.Wait()
+}
+
+func certSource(o Options) (servingcert.Source, error) {
+	if o.CertFile != "" {
+		return servingcert.NewFromFiles(o.CertFile, o.KeyFile, o.CAFile, certPollInterval)
+	}
+	host, _, _ := net.SplitHostPort(o.AdvertiseAddress) // checked by validate
+	return servingcert.NewSelfSigned([]string{host})
+}
+
+func listen(l net.Listener, addr string) (net.Listener, error) {
+	if l != nil {
+		return l, nil
+	}
+	return net.Listen("tcp", addr)
+}
+
+// serve treats a server stopped before it started serving as a normal stop.
+func serve(s *grpc.Server, l net.Listener) error {
+	if err := s.Serve(l); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		return err
+	}
+	return nil
+}
+
+// stopGracefully waits up to shutdownTimeout for in-flight calls, then closes what is left.
+func stopGracefully(servers ...*grpc.Server) {
+	var wg sync.WaitGroup
+	for _, s := range servers {
+		wg.Go(s.GracefulStop)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(shutdownTimeout):
+		for _, s := range servers {
+			s.Stop()
+		}
+		<-done
+	}
+}

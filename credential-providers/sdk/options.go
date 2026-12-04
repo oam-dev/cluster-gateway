@@ -1,0 +1,144 @@
+package sdk
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/spf13/pflag"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/utils/clock"
+)
+
+// ProtocolVersion is the credential provider protocol version this SDK serves.
+const ProtocolVersion = "v1alpha1"
+
+const serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+// Options configures Run. Zero values take the defaults noted on each field.
+type Options struct {
+	Name                      string
+	Namespace                 string // default: the pod's service account namespace
+	AllowedCaller             string
+	ListenAddress             string // default ":8443"
+	HealthListenAddress       string // default ":8081"
+	AdvertiseAddress          string // default "credential-provider-<Name>.<Namespace>.svc:8443"
+	DeploymentName            string // default from env DEPLOYMENT_NAME
+	Identity                  string // default from env POD_NAME, then os.Hostname()
+	CertFile, KeyFile, CAFile string
+	LeaseDuration             time.Duration // default 15s
+	RenewDeadline             time.Duration // default 10s
+	RetryPeriod               time.Duration // default 2s
+	HealthCheckInterval       time.Duration // default 30s
+	ExtraRegistrationData     map[string]string
+
+	// Seams for tests and the conformance suite. Leave nil in production.
+	KubeClient     kubernetes.Interface // default: in-cluster client
+	Clock          clock.WithTicker     // default: clock.RealClock{}
+	Logger         *slog.Logger         // default: JSON handler on stderr
+	Listener       net.Listener         // overrides ListenAddress
+	HealthListener net.Listener         // overrides HealthListenAddress
+}
+
+// BindFlags registers the command-line flags for o on fs.
+func BindFlags(fs *pflag.FlagSet, o *Options) {
+	fs.StringVar(&o.Name, "name", o.Name, "provider name, a DNS label")
+	fs.StringVar(&o.Namespace, "namespace", o.Namespace, "namespace of the provider (default: the pod's namespace)")
+	fs.StringVar(&o.AllowedCaller, "allowed-caller", o.AllowedCaller, "username allowed to call, e.g. system:serviceaccount:vela-system:cluster-gateway")
+	fs.StringVar(&o.ListenAddress, "listen-address", o.ListenAddress, "gRPC TLS listen address (default \":8443\")")
+	fs.StringVar(&o.HealthListenAddress, "health-listen-address", o.HealthListenAddress, "plaintext gRPC health listen address (default \":8081\")")
+	fs.StringVar(&o.AdvertiseAddress, "advertise-address", o.AdvertiseAddress, "host:port cluster-gateway dials (default \"credential-provider-<name>.<namespace>.svc:8443\")")
+	fs.StringVar(&o.DeploymentName, "deployment-name", o.DeploymentName, "Deployment that owns the registration Secret (default: env DEPLOYMENT_NAME)")
+	fs.StringVar(&o.CertFile, "tls-cert-file", o.CertFile, "serving certificate file; set with --tls-key-file and --tls-ca-file, else a self-signed certificate is used")
+	fs.StringVar(&o.KeyFile, "tls-key-file", o.KeyFile, "serving key file")
+	fs.StringVar(&o.CAFile, "tls-ca-file", o.CAFile, "CA file clients must trust")
+	fs.DurationVar(&o.LeaseDuration, "leader-elect-lease-duration", o.LeaseDuration, "leader Lease duration (default 15s)")
+	fs.DurationVar(&o.RenewDeadline, "leader-elect-renew-deadline", o.RenewDeadline, "leader renew deadline (default 10s)")
+	fs.DurationVar(&o.RetryPeriod, "leader-elect-retry-period", o.RetryPeriod, "leader retry period (default 2s)")
+	fs.DurationVar(&o.HealthCheckInterval, "health-check-interval", o.HealthCheckInterval, "interval of the provider health check (default 30s)")
+}
+
+func (o *Options) setDefaults() {
+	if o.Namespace == "" {
+		if b, err := os.ReadFile(serviceAccountNamespaceFile); err == nil {
+			o.Namespace = strings.TrimSpace(string(b))
+		}
+	}
+	if o.ListenAddress == "" {
+		o.ListenAddress = ":8443"
+	}
+	if o.HealthListenAddress == "" {
+		o.HealthListenAddress = ":8081"
+	}
+	if o.AdvertiseAddress == "" {
+		o.AdvertiseAddress = fmt.Sprintf("credential-provider-%s.%s.svc:8443", o.Name, o.Namespace)
+	}
+	if o.DeploymentName == "" {
+		o.DeploymentName = os.Getenv("DEPLOYMENT_NAME")
+	}
+	if o.Identity == "" {
+		o.Identity = os.Getenv("POD_NAME")
+	}
+	if o.Identity == "" {
+		o.Identity, _ = os.Hostname() // an empty identity is rejected by validate
+	}
+	if o.LeaseDuration == 0 {
+		o.LeaseDuration = 15 * time.Second
+	}
+	if o.RenewDeadline == 0 {
+		o.RenewDeadline = 10 * time.Second
+	}
+	if o.RetryPeriod == 0 {
+		o.RetryPeriod = 2 * time.Second
+	}
+	if o.HealthCheckInterval == 0 {
+		o.HealthCheckInterval = 30 * time.Second
+	}
+	if o.Clock == nil {
+		o.Clock = clock.RealClock{}
+	}
+	if o.Logger == nil {
+		o.Logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	}
+}
+
+func (o *Options) validate() error {
+	var errs []error
+	switch {
+	case o.Name == "":
+		errs = append(errs, errors.New("Name is required"))
+	case o.Name == "kubeconfig":
+		errs = append(errs, errors.New("Name \"kubeconfig\" is reserved"))
+	default:
+		for _, msg := range validation.IsDNS1123Label(o.Name) {
+			errs = append(errs, fmt.Errorf("Name %q: %s", o.Name, msg))
+		}
+	}
+	for _, f := range [][2]string{
+		{"Namespace", o.Namespace}, {"AllowedCaller", o.AllowedCaller}, {"DeploymentName", o.DeploymentName}, {"Identity", o.Identity},
+	} {
+		if f[1] == "" {
+			errs = append(errs, fmt.Errorf("%s is required", f[0]))
+		}
+	}
+	if host, _, err := net.SplitHostPort(o.AdvertiseAddress); err != nil || host == "" {
+		errs = append(errs, fmt.Errorf("AdvertiseAddress %q must be host:port", o.AdvertiseAddress))
+	}
+	anyTLS := o.CertFile != "" || o.KeyFile != "" || o.CAFile != ""
+	allTLS := o.CertFile != "" && o.KeyFile != "" && o.CAFile != ""
+	if anyTLS && !allTLS {
+		errs = append(errs, errors.New("CertFile, KeyFile and CAFile must be set together"))
+	}
+	if o.LeaseDuration < time.Second {
+		errs = append(errs, fmt.Errorf("LeaseDuration %s is shorter than 1s", o.LeaseDuration))
+	}
+	if o.RenewDeadline >= o.LeaseDuration {
+		errs = append(errs, fmt.Errorf("RenewDeadline %s must be shorter than LeaseDuration %s", o.RenewDeadline, o.LeaseDuration))
+	}
+	return errors.Join(errs...)
+}
