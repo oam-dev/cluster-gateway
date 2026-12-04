@@ -1,0 +1,90 @@
+package fake
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/kubevela/cluster-credential-providers/sdk"
+)
+
+// Schema is the provider-config the fake provider accepts.
+const Schema = `{"type":"object","additionalProperties":false,"required":["clusterName"],"properties":{"clusterName":{"type":"string","minLength":1}}}`
+
+var (
+	_ sdk.Provider      = (*Provider)(nil)
+	_ sdk.Describer     = (*Provider)(nil)
+	_ sdk.Authorizer    = (*Provider)(nil)
+	_ sdk.HealthChecker = (*Provider)(nil)
+)
+
+type config struct {
+	ClusterName string `json:"clusterName"`
+}
+
+// Provider issues tokens from a fake Cloud.
+type Provider struct {
+	Cloud     *Cloud
+	TokenLife time.Duration // default 14m
+}
+
+func NewProvider(cloud *Cloud) *Provider {
+	return &Provider{Cloud: cloud, TokenLife: 14 * time.Minute}
+}
+
+func (p *Provider) Schema() []byte { return []byte(Schema) }
+
+func (p *Provider) GetCredential(_ context.Context, req sdk.CredentialRequest) (sdk.Credential, error) {
+	cfg, err := parse(req.ConfigJSON)
+	if err != nil {
+		return sdk.Credential{}, err
+	}
+	token, expiry, err := p.Cloud.mint(cfg.ClusterName, p.TokenLife)
+	if err != nil {
+		return sdk.Credential{}, classify(err)
+	}
+	return sdk.Credential{Token: token, Expiration: expiry}, nil
+}
+
+func (p *Provider) DescribeCluster(_ context.Context, req sdk.DescribeRequest) (sdk.ClusterDescription, error) {
+	cfg, err := parse(req.ConfigJSON)
+	if err != nil {
+		return sdk.ClusterDescription{}, err
+	}
+	ca, err := p.Cloud.describe()
+	if err != nil {
+		return sdk.ClusterDescription{}, classify(err)
+	}
+	return sdk.ClusterDescription{
+		Endpoint: "https://" + cfg.ClusterName + ".fake.invalid",
+		CAPEM:    ca,
+		Phase:    sdk.PhaseReady,
+	}, nil
+}
+
+func (p *Provider) Authorize(_ context.Context, req sdk.AuthorizeRequest) error {
+	if p.Cloud.isDenied(req.Cluster) {
+		return sdk.PermissionDenied(fmt.Errorf("cluster %q is denied", req.Cluster))
+	}
+	return nil
+}
+
+func (p *Provider) Check(context.Context) error { return p.Cloud.checkIdentity() }
+
+func parse(configJSON []byte) (config, error) {
+	var cfg config
+	if err := json.Unmarshal(configJSON, &cfg); err != nil {
+		return config{}, sdk.InvalidConfig(err)
+	}
+	return cfg, nil
+}
+
+// classify marks a cloud error for the SDK: a refusal is final, anything else is transient.
+func classify(err error) error {
+	if errors.Is(err, errRefused) {
+		return sdk.PermissionDenied(err)
+	}
+	return sdk.Unavailable(err)
+}

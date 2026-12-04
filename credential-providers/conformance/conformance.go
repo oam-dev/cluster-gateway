@@ -1,0 +1,368 @@
+package conformance
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"log/slog"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	appsv1 "k8s.io/api/apps/v1"
+	authnv1 "k8s.io/api/authentication/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	testingclock "k8s.io/utils/clock/testing"
+	"k8s.io/utils/ptr"
+
+	"github.com/kubevela/cluster-credential-providers/api/v1alpha1"
+	"github.com/kubevela/cluster-credential-providers/sdk"
+	"github.com/kubevela/cluster-credential-providers/sdk/auth"
+	"github.com/kubevela/cluster-credential-providers/sdk/leader"
+	"github.com/kubevela/cluster-credential-providers/sdk/registration"
+)
+
+const (
+	providerName       = "conformance"
+	namespace          = "conformance"
+	deploymentName     = "provider"
+	deploymentUID      = types.UID("conformance-deployment-uid")
+	serverName         = "credential-provider-conformance.conformance.svc"
+	allowedCaller      = "system:serviceaccount:vela-system:cluster-gateway"
+	goodToken          = "allowed-caller-token"
+	otherCallerToken   = "other-caller-token"
+	wrongAudienceToken = "wrong-audience-token"
+	leaderWait         = 5 * time.Second // bounds the real-time leader election waits
+)
+
+// Describe registers the conformance specs as a Ginkgo container. Call it at the top level
+// of a _test.go file in a package that has a Ginkgo suite (RunSpecs).
+func Describe(f Factory) bool {
+	return ginkgo.Describe("credential provider conformance", func() {
+		var (
+			h         Harness
+			clk       *testingclock.FakeClock
+			client    *k8sfake.Clientset
+			logs      *logBuffer
+			lis       *bufconn.Listener
+			health    func() healthpb.HealthCheckResponse_ServingStatus
+			conn      *grpc.ClientConn
+			describer sdk.Describer
+		)
+
+		getCredential := func(c *grpc.ClientConn, token string, config []byte) (*v1alpha1.Credential, error) {
+			ctx, cancel := context.WithTimeout(withToken(token), 5*time.Second)
+			defer cancel()
+			return v1alpha1.NewCredentialProviderClient(c).GetCredential(ctx, &v1alpha1.CredentialRequest{
+				Cluster: h.Cluster, ConfigJson: config, RequestId: "conformance",
+			})
+		}
+		get := func() (*v1alpha1.Credential, error) { return getCredential(conn, goodToken, h.ValidConfig) }
+		mustGet := func() *v1alpha1.Credential {
+			ginkgo.GinkgoHelper()
+			c, err := get()
+			Expect(err).NotTo(HaveOccurred())
+			return c
+		}
+		// lifeOf is the time from now until c expires; call it before advancing the clock.
+		lifeOf := func(c *v1alpha1.Credential) time.Duration {
+			ginkgo.GinkgoHelper()
+			Expect(c.GetExpiration()).NotTo(BeNil(), "the provider returned a credential without an expiry; every credential must expire")
+			return c.GetExpiration().AsTime().Sub(clk.Now())
+		}
+
+		ginkgo.BeforeEach(func() {
+			clk = testingclock.NewFakeClock(time.Now())
+			h = f(clk)
+			describer, _ = h.Provider.(sdk.Describer)
+			client = newClient()
+			logs = &logBuffer{}
+		})
+
+		ginkgo.JustBeforeEach(func() {
+			lis = bufconn.Listen(1 << 20)
+			healthLis := bufconn.Listen(1 << 20)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- sdk.Run(ctx, h.Provider, sdk.Options{
+					Name:           providerName,
+					Namespace:      namespace,
+					AllowedCaller:  allowedCaller,
+					DeploymentName: deploymentName,
+					Identity:       "conformance-a",
+					LeaseDuration:  time.Second,
+					RenewDeadline:  400 * time.Millisecond,
+					RetryPeriod:    100 * time.Millisecond,
+					KubeClient:     client,
+					Clock:          clk,
+					Logger:         slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+					Listener:       lis,
+					HealthListener: healthLis,
+				})
+			}()
+			ginkgo.DeferCleanup(func() {
+				cancel()
+				Eventually(done).WithTimeout(10 * time.Second).Should(Receive(BeNil()))
+			})
+			health = healthOf(dial(healthLis, insecure.NewCredentials()))
+		})
+
+		ginkgo.Context("while leading", func() {
+			ginkgo.JustBeforeEach(func() {
+				Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
+				conn = dial(lis, trusting(registrationSecret(client).Data[registration.KeyCA]))
+			})
+
+			for _, c := range []struct{ name, token string }{
+				{"RejectsMissingToken", ""},
+				{"RejectsOtherCaller", otherCallerToken},
+				{"RejectsWrongAudience", wrongAudienceToken},
+			} {
+				ginkgo.It(c.name, func() {
+					_, err := getCredential(conn, c.token, h.ValidConfig)
+					Expect(status.Code(err)).To(Equal(codes.Unauthenticated))
+					Expect(h.Cloud.Calls()).To(BeZero())
+				})
+			}
+
+			ginkgo.It("RejectsInvalidConfig", func() {
+				_, err := getCredential(conn, goodToken, h.InvalidConfig)
+				Expect(status.Code(err)).To(Equal(codes.InvalidArgument))
+			})
+
+			ginkgo.It("ReturnsExpiringCredential", func() {
+				c := mustGet()
+				cert := c.GetClientCertificate()
+				Expect(c.GetToken() != "" || (len(cert.GetCertPem()) > 0 && len(cert.GetKeyPem()) > 0)).
+					To(BeTrue(), "the credential holds neither a token nor a client certificate and key")
+				Expect(lifeOf(c)).To(BeNumerically(">", 0), "the credential must expire after the clock's now")
+			})
+
+			ginkgo.It("ServesFromCacheWithinHalfLife", func() {
+				first := mustGet()
+				clk.Step(lifeOf(first) * 49 / 100)
+				Expect(proto.Equal(mustGet(), first)).To(BeTrue(), "the cached credential is served")
+				Expect(h.Cloud.Calls()).To(Equal(1))
+			})
+
+			ginkgo.It("MintsAfterHalfLife", func() {
+				first := mustGet()
+				clk.Step(lifeOf(first) * 51 / 100)
+				mustGet()
+				Expect(h.Cloud.Calls()).To(Equal(2))
+			})
+
+			ginkgo.It("SharesConcurrentMints", func() {
+				errs := make(chan error, 20)
+				var wg sync.WaitGroup
+				for range 20 {
+					wg.Go(func() {
+						_, err := get()
+						errs <- err
+					})
+				}
+				wg.Wait()
+				close(errs)
+				for err := range errs {
+					Expect(err).NotTo(HaveOccurred())
+				}
+				Expect(h.Cloud.Calls()).To(Equal(1))
+			})
+
+			ginkgo.It("DropsCacheOnRefusal", func() {
+				first := mustGet()
+				clk.Step(lifeOf(first) * 51 / 100)
+				h.Cloud.Refuse()
+				_, err := get()
+				Expect(status.Code(err)).To(Equal(codes.PermissionDenied))
+
+				h.Cloud.Reset()
+				before := h.Cloud.Calls()
+				mustGet()
+				Expect(h.Cloud.Calls()).To(BeNumerically(">", before), "the old credential must not be served")
+			})
+
+			ginkgo.It("ServesStaleWhileUnavailable", func() {
+				first := mustGet()
+				clk.Step(lifeOf(first) * 51 / 100)
+				h.Cloud.MakeUnavailable()
+				Expect(proto.Equal(mustGet(), first)).To(BeTrue(), "the first credential is served while the cloud is unavailable")
+
+				clk.SetTime(first.GetExpiration().AsTime().Add(-29 * time.Second))
+				_, err := get()
+				Expect(status.Code(err)).To(Equal(codes.Unavailable))
+			})
+
+			ginkgo.It("DescribeHonoursMaxAge", func() {
+				if describer == nil {
+					ginkgo.Skip("the provider is not an sdk.Describer")
+				}
+				describe := func(maxAge time.Duration) time.Time {
+					ginkgo.GinkgoHelper()
+					ctx, cancel := context.WithTimeout(withToken(goodToken), 5*time.Second)
+					defer cancel()
+					d, err := v1alpha1.NewCredentialProviderClient(conn).DescribeCluster(ctx, &v1alpha1.DescribeClusterRequest{
+						Cluster: h.Cluster, ConfigJson: h.ValidConfig, RequestId: "conformance", MaxAge: durationpb.New(maxAge),
+					})
+					Expect(err).NotTo(HaveOccurred())
+					Expect(d.GetObservedAt()).NotTo(BeNil())
+					return d.GetObservedAt().AsTime()
+				}
+				first := describe(5 * time.Minute)
+				clk.Step(time.Minute)
+				Expect(describe(5 * time.Minute)).To(BeTemporally("==", first))
+				Expect(describe(0)).To(BeTemporally(">", first))
+			})
+
+			ginkgo.It("KeepsCredentialOutOfLogs", func() {
+				c := mustGet()
+				Expect(logs.String()).NotTo(BeEmpty(), "the SDK logs every call")
+				for _, secret := range [][]byte{[]byte(c.GetToken()), c.GetClientCertificate().GetCertPem(), c.GetClientCertificate().GetKeyPem()} {
+					if len(secret) > 0 {
+						Expect(logs.String()).NotTo(ContainSubstring(string(secret)))
+					}
+				}
+			})
+		})
+
+		ginkgo.It("RegistersBeforeServing", func() {
+			Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
+			s := registrationSecret(client)
+			Expect(s.Labels).To(HaveKeyWithValue(registration.LabelProvider, providerName))
+			Expect(s.Labels).NotTo(HaveKey(registration.LabelCredentialType))
+			for _, k := range []string{
+				registration.KeyEndpoint, registration.KeyCA, registration.KeyProtocolVersions, registration.KeyCapabilities, registration.KeySchema,
+			} {
+				Expect(s.Data).To(HaveKeyWithValue(k, Not(BeEmpty())))
+			}
+			Expect(s.OwnerReferences).To(ContainElement(SatisfyAll(
+				HaveField("Kind", "Deployment"), HaveField("Name", deploymentName), HaveField("UID", deploymentUID),
+			)))
+		})
+
+		ginkgo.Context("on standby", func() {
+			ginkgo.BeforeEach(func() {
+				now := metav1.NewMicroTime(time.Now())
+				_, err := client.CoordinationV1().Leases(namespace).Create(context.Background(), &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{Name: leader.LeaseName(providerName), Namespace: namespace},
+					Spec: coordinationv1.LeaseSpec{
+						HolderIdentity: ptr.To("another-instance"), LeaseDurationSeconds: ptr.To[int32](60),
+						AcquireTime: &now, RenewTime: &now,
+					},
+				}, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+			})
+
+			ginkgo.It("StandbyRefuses", func() {
+				Eventually(health).Should(Equal(healthpb.HealthCheckResponse_NOT_SERVING))
+				Consistently(health, time.Second).Should(Equal(healthpb.HealthCheckResponse_NOT_SERVING))
+				// A standby writes no registration Secret, so there is no CA to trust.
+				insecureTLS := credentials.NewTLS(&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+				_, err := getCredential(dial(lis, insecureTLS), goodToken, h.ValidConfig)
+				Expect(status.Code(err)).To(Equal(codes.Unavailable))
+				Expect(h.Cloud.Calls()).To(BeZero())
+			})
+		})
+	})
+}
+
+// newClient returns a clientset with the provider's Deployment and a TokenReview reactor that
+// knows three tokens: the allowed caller's, another caller's, and one for another audience.
+func newClient() *k8sfake.Clientset {
+	client := k8sfake.NewClientset(&appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: deploymentName, Namespace: namespace, UID: deploymentUID},
+	})
+	audience := []string{auth.Audience(providerName)}
+	reviews := map[string]authnv1.TokenReviewStatus{
+		goodToken:          {Authenticated: true, User: authnv1.UserInfo{Username: allowedCaller}, Audiences: audience},
+		otherCallerToken:   {Authenticated: true, User: authnv1.UserInfo{Username: "system:serviceaccount:default:intruder"}, Audiences: audience},
+		wrongAudienceToken: {Authenticated: true, User: authnv1.UserInfo{Username: allowedCaller}, Audiences: []string{"https://kubernetes.default.svc"}},
+	}
+	client.PrependReactor("create", "tokenreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		review := action.(k8stesting.CreateAction).GetObject().(*authnv1.TokenReview).DeepCopy()
+		review.Status = reviews[review.Spec.Token]
+		return true, review, nil
+	})
+	return client
+}
+
+func registrationSecret(client *k8sfake.Clientset) *corev1.Secret {
+	ginkgo.GinkgoHelper()
+	s, err := client.CoreV1().Secrets(namespace).Get(context.Background(), registration.SecretName(providerName), metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred(), "the registration Secret must exist")
+	return s
+}
+
+func withToken(token string) context.Context {
+	if token == "" {
+		return context.Background()
+	}
+	return metadata.AppendToOutgoingContext(context.Background(), "authorization", "Bearer "+token)
+}
+
+func dial(lis *bufconn.Listener, creds credentials.TransportCredentials) *grpc.ClientConn {
+	ginkgo.GinkgoHelper()
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(creds))
+	Expect(err).NotTo(HaveOccurred())
+	ginkgo.DeferCleanup(conn.Close)
+	return conn
+}
+
+func trusting(caPEM []byte) credentials.TransportCredentials {
+	ginkgo.GinkgoHelper()
+	pool := x509.NewCertPool()
+	Expect(pool.AppendCertsFromPEM(caPEM)).To(BeTrue(), "the registration Secret holds a PEM CA")
+	return credentials.NewTLS(&tls.Config{ServerName: serverName, RootCAs: pool, MinVersion: tls.VersionTLS12})
+}
+
+func healthOf(conn *grpc.ClientConn) func() healthpb.HealthCheckResponse_ServingStatus {
+	return func() healthpb.HealthCheckResponse_ServingStatus {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		resp, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
+		if err != nil {
+			return healthpb.HealthCheckResponse_UNKNOWN
+		}
+		return resp.Status
+	}
+}
+
+// logBuffer collects the SDK's log lines; slog handlers write from many goroutines.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}

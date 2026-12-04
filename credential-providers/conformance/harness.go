@@ -1,0 +1,29 @@
+// Package conformance checks a credential provider against the behaviour cluster-gateway relies
+// on, by serving it with sdk.Run and calling it over gRPC. Its specs run against a fake cloud.
+package conformance
+
+import (
+	"k8s.io/utils/clock"
+
+	"github.com/kubevela/cluster-credential-providers/sdk"
+)
+
+// FakeCloud is the provider's cloud, controlled by the specs.
+type FakeCloud interface {
+	Refuse()          // the next cloud calls are refused
+	MakeUnavailable() // the next cloud calls fail as unavailable
+	Reset()           // back to normal
+	Calls() int       // number of credential mints so far
+}
+
+// Harness is one provider under test, with its fake cloud and sample configs.
+type Harness struct {
+	Provider      sdk.Provider
+	Cloud         FakeCloud
+	ValidConfig   []byte // passes the provider's schema
+	InvalidConfig []byte // fails it
+	Cluster       string
+}
+
+// Factory builds a fresh provider. The provider must use clk for every expiry it computes.
+type Factory func(clk clock.Clock) Harness
