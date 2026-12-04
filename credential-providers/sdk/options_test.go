@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"log/slog"
 	"os"
 	"time"
 
@@ -32,7 +33,7 @@ var _ = Describe("Options", func() {
 		Expect(o.RetryPeriod).To(Equal(2 * time.Second))
 		Expect(o.HealthCheckInterval).To(Equal(30 * time.Second))
 		Expect(o.Clock).To(Equal(clock.RealClock{}))
-		Expect(o.Logger).NotTo(BeNil())
+		Expect(o.Logger).To(BeIdenticalTo(slog.Default()))
 	})
 
 	It("keeps values that are already set", func() {

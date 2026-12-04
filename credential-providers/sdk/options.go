@@ -42,7 +42,7 @@ type Options struct {
 	// Seams for tests and the conformance suite. Leave nil in production.
 	KubeClient     kubernetes.Interface // default: in-cluster client
 	Clock          clock.WithTicker     // default: clock.RealClock{}
-	Logger         *slog.Logger         // default: JSON handler on stderr
+	Logger         *slog.Logger         // default: slog.Default(), the sink the toolkit packages log to
 	Listener       net.Listener         // overrides ListenAddress
 	HealthListener net.Listener         // overrides HealthListenAddress
 }
@@ -105,7 +105,7 @@ func (o *Options) setDefaults() {
 		o.Clock = clock.RealClock{}
 	}
 	if o.Logger == nil {
-		o.Logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+		o.Logger = slog.Default()
 	}
 }
 
