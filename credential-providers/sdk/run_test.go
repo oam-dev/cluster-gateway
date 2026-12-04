@@ -77,6 +77,16 @@ func (*describingRunProvider) DescribeCluster(context.Context, DescribeRequest) 
 	return ClusterDescription{Phase: PhaseReady}, nil
 }
 
+type countingSchemaProvider struct {
+	runProvider
+	calls atomic.Int32
+}
+
+func (p *countingSchemaProvider) Schema() []byte {
+	p.calls.Add(1)
+	return []byte(testSchema)
+}
+
 type badSchemaProvider struct{ runProvider }
 
 func (*badSchemaProvider) Schema() []byte { return []byte(`{"type":`) }
@@ -397,6 +407,14 @@ var _ = Describe("Run", func() {
 		cred, err := getCredential(conn)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cred.GetToken()).To(Equal(testToken))
+	})
+
+	It("asks the provider for its schema once and registers those bytes", func() {
+		p := &countingSchemaProvider{}
+		in := startRun(p, runOptions(client, "a"))
+		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		Expect(registrationData(client)()).To(HaveKeyWithValue(registration.KeySchema, []byte(testSchema)))
+		Expect(p.calls.Load()).To(BeEquivalentTo(1))
 	})
 
 	It("registers the describe capability for a Describer", func() {

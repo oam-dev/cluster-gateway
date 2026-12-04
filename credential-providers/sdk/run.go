@@ -38,7 +38,8 @@ func Run(ctx context.Context, p Provider, o Options) error {
 	if err := o.validate(); err != nil {
 		return fmt.Errorf("invalid options: %w", err)
 	}
-	validator, err := schema.Compile(p.Schema())
+	schemaJSON := p.Schema() // once: every registration write publishes the bytes that were compiled
+	validator, err := schema.Compile(schemaJSON)
 	if err != nil {
 		return fmt.Errorf("compile provider schema: %w", err)
 	}
@@ -107,7 +108,7 @@ func Run(ctx context.Context, p Provider, o Options) error {
 				CAPEM:            certs.CAPEM(),
 				ProtocolVersions: []string{ProtocolVersion},
 				Capabilities:     capabilities,
-				SchemaJSON:       p.Schema(),
+				SchemaJSON:       schemaJSON,
 				Extra:            o.ExtraRegistrationData,
 				DeploymentName:   o.DeploymentName,
 			})
