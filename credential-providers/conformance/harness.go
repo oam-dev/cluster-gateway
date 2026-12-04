@@ -19,6 +19,9 @@ type FakeCloud interface {
 }
 
 // Harness is one provider under test, with its fake cloud and sample configs.
+// The provider's credentials must live longer than 60s, twice the SDK's 30s stale margin.
+// The provider must log through slog.Default() (or the log package) so that
+// KeepsCredentialOutOfLogs sees its output.
 type Harness struct {
 	Provider      sdk.Provider
 	Cloud         FakeCloud

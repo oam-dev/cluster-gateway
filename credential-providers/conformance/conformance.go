@@ -7,6 +7,8 @@ import (
 	"crypto/x509"
 	"log/slog"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +39,7 @@ import (
 	"github.com/kubevela/cluster-credential-providers/api/v1alpha1"
 	"github.com/kubevela/cluster-credential-providers/sdk"
 	"github.com/kubevela/cluster-credential-providers/sdk/auth"
+	"github.com/kubevela/cluster-credential-providers/sdk/cache"
 	"github.com/kubevela/cluster-credential-providers/sdk/leader"
 	"github.com/kubevela/cluster-credential-providers/sdk/registration"
 )
@@ -201,6 +204,7 @@ func Describe(f Factory) bool {
 				h.Cloud.MakeUnavailable()
 				_, err = get()
 				Expect(status.Code(err)).To(Equal(codes.Unavailable), "the refused credential must not be served stale")
+				Expect(health()).To(Equal(healthpb.HealthCheckResponse_SERVING), "still leading, so Unavailable came from the cloud")
 
 				h.Cloud.Reset()
 				Expect(proto.Equal(mustGet(), first)).To(BeFalse(), "a new credential is minted")
@@ -208,6 +212,8 @@ func Describe(f Factory) bool {
 
 			ginkgo.It("ServesStaleWhileUnavailable", func() {
 				first := mustGet()
+				Expect(lifeOf(first)).To(BeNumerically(">", 2*cache.StaleGrace),
+					"this spec needs credentials that live longer than twice the SDK's %s stale margin", cache.StaleGrace)
 				clk.Step(lifeOf(first) * 51 / 100)
 				h.Cloud.MakeUnavailable()
 				Expect(proto.Equal(mustGet(), first)).To(BeTrue(), "the first credential is served while the cloud is unavailable")
@@ -215,6 +221,7 @@ func Describe(f Factory) bool {
 				clk.SetTime(first.GetExpiration().AsTime().Add(-29 * time.Second))
 				_, err := get()
 				Expect(status.Code(err)).To(Equal(codes.Unavailable))
+				Expect(health()).To(Equal(healthpb.HealthCheckResponse_SERVING), "still leading, so Unavailable came from the stale cutoff")
 			})
 
 			ginkgo.It("DescribeHonoursMaxAge", func() {
@@ -239,11 +246,15 @@ func Describe(f Factory) bool {
 			})
 
 			ginkgo.It("KeepsCredentialOutOfLogs", func() {
+				// Provider code logs through slog.Default (and the log package); capture it with the SDK's log.
+				ginkgo.DeferCleanup(slog.SetDefault, slog.Default())
+				slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 				c := mustGet()
 				Expect(logs.String()).NotTo(BeEmpty(), "the SDK logs every call")
-				for _, secret := range [][]byte{[]byte(c.GetToken()), c.GetClientCertificate().GetCertPem(), c.GetClientCertificate().GetKeyPem()} {
+				for _, secret := range [][]byte{[]byte(c.GetToken()), c.GetClientCertificate().GetKeyPem()} {
 					if len(secret) > 0 {
-						Expect(logs.String()).NotTo(ContainSubstring(string(secret)))
+						// A boolean, so a failure does not print the secret.
+						Expect(strings.Contains(logs.String(), string(secret))).To(BeFalse(), "the log contains the credential")
 					}
 				}
 			})
@@ -324,7 +335,10 @@ func newClient() *k8sfake.Clientset {
 	}
 	client.PrependReactor("create", "tokenreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		review := action.(k8stesting.CreateAction).GetObject().(*authnv1.TokenReview).DeepCopy()
-		review.Status = reviews[review.Spec.Token]
+		// Like the API server, authenticate only a review that asks for the provider's audience.
+		if slices.Contains(review.Spec.Audiences, audience[0]) {
+			review.Status = reviews[review.Spec.Token]
+		}
 		return true, review, nil
 	})
 	return client
