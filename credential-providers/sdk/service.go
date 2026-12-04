@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"k8s.io/utils/clock"
 
@@ -64,33 +65,36 @@ func (s *service) setLeading(leading bool) {
 
 func (s *service) GetCredential(ctx context.Context, r *v1alpha1.CredentialRequest) (_ *v1alpha1.Credential, err error) {
 	req := credentialRequestFromProto(r)
-	fromCache := false
-	defer func() { s.logCall(MethodGetCredential, req.RequestID, req.Cluster, req.TriggeredBy, err, fromCache) }()
+	c := &call{method: MethodGetCredential}
+	defer func() { s.logCall(c, err) }()
 
-	if err := s.check(ctx, req.ConfigJSON); err != nil {
+	ctx, err = s.check(ctx, c, req.ConfigJSON,
+		"request_id", truncate(req.RequestID), "cluster", truncate(req.Cluster), "triggered_by", truncate(req.TriggeredBy))
+	if err != nil {
 		return nil, err
 	}
 	key := cache.NewKey(req.Cluster, req.ConfigJSON)
 	if err := s.authorize(ctx, AuthorizeRequest{
 		Method: MethodGetCredential, Cluster: req.Cluster, ConfigJSON: req.ConfigJSON,
 		Endpoint: req.Endpoint, RequestID: req.RequestID, TriggeredBy: req.TriggeredBy,
-	}); err != nil {
+	}, c); err != nil {
 		if status.Code(err) == codes.PermissionDenied {
 			s.creds.Drop(key) // only a refusal drops; stale-serve needs the entry through an outage
 		}
 		return nil, err
 	}
-	cred, fromCache, err := s.creds.Get(ctx, key, func(mctx context.Context) (c Credential, _ time.Time, err error) {
-		defer s.recoverPanic(MethodGetCredential, req.RequestID, req.Cluster, &err)
-		c, err = s.provider.GetCredential(mctx, req)
+	cred, fromCache, err := s.creds.Get(ctx, key, func(mctx context.Context) (cred Credential, _ time.Time, err error) {
+		defer s.recoverPanic(c, &err)
+		cred, err = s.provider.GetCredential(mctx, req)
 		if err == nil {
-			err = Unavailable(validateCredential(c, s.clock.Now()))
+			err = Unavailable(validateCredential(cred, s.clock.Now()))
 		}
 		if err != nil {
 			return Credential{}, time.Time{}, err
 		}
-		return c, c.Expiration, nil
+		return cred, cred.Expiration, nil
 	})
+	c.fromCache = fromCache
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -99,10 +103,11 @@ func (s *service) GetCredential(ctx context.Context, r *v1alpha1.CredentialReque
 
 func (s *service) DescribeCluster(ctx context.Context, r *v1alpha1.DescribeClusterRequest) (_ *v1alpha1.ClusterDescription, err error) {
 	req := describeRequestFromProto(r)
-	fromCache := false
-	defer func() { s.logCall(MethodDescribeCluster, req.RequestID, req.Cluster, "", err, fromCache) }()
+	c := &call{method: MethodDescribeCluster}
+	defer func() { s.logCall(c, err) }()
 
-	if err := s.check(ctx, req.ConfigJSON); err != nil {
+	ctx, err = s.check(ctx, c, req.ConfigJSON, "request_id", truncate(req.RequestID), "cluster", truncate(req.Cluster))
+	if err != nil {
 		return nil, err
 	}
 	describer, ok := s.provider.(Describer)
@@ -111,66 +116,95 @@ func (s *service) DescribeCluster(ctx context.Context, r *v1alpha1.DescribeClust
 	}
 	if err := s.authorize(ctx, AuthorizeRequest{
 		Method: MethodDescribeCluster, Cluster: req.Cluster, ConfigJSON: req.ConfigJSON, RequestID: req.RequestID,
-	}); err != nil {
+	}, c); err != nil {
 		return nil, err
 	}
 	key := cache.NewKey(req.Cluster, req.ConfigJSON)
 	desc, _, fromCache, err := s.descs.Get(ctx, key, req.MaxAge, func(dctx context.Context) (d ClusterDescription, err error) {
-		defer s.recoverPanic(MethodDescribeCluster, req.RequestID, req.Cluster, &err)
+		defer s.recoverPanic(c, &err)
 		d, err = describer.DescribeCluster(dctx, req)
 		if err == nil && d.ObservedAt.IsZero() {
 			d.ObservedAt = s.clock.Now()
 		}
 		return d, err
 	})
+	c.fromCache = fromCache
 	if err != nil {
 		return nil, toStatus(err)
 	}
 	return descriptionToProto(desc), nil
 }
 
-// check runs the leader, caller and config checks. It returns a gRPC status error.
-func (s *service) check(ctx context.Context, configJSON []byte) error {
+// call is what one RPC logs.
+type call struct {
+	method    string
+	fields    []any // the request fields, set only once the caller is authenticated
+	fromCache bool
+	hideError bool // a schema validation message repeats config values
+}
+
+// maxLoggedField bounds each logged request field: callers choose them.
+const maxLoggedField = 256
+
+func truncate(v string) string {
+	if len(v) > maxLoggedField {
+		return v[:maxLoggedField]
+	}
+	return v
+}
+
+// check runs the leader, caller and config checks. It returns the context to pass on, with the
+// caller's metadata (and so its bearer token) removed, or a gRPC status error.
+func (s *service) check(ctx context.Context, c *call, configJSON []byte, fields ...any) (context.Context, error) {
 	if !s.leading.Load() {
-		return status.Error(codes.Unavailable, "not the leader")
+		return nil, status.Error(codes.Unavailable, "not the leader")
 	}
 	if err := s.authn.Authenticate(ctx); err != nil {
-		return err
+		return nil, err
 	}
+	c.fields = fields
 	if err := s.validator.Validate(configJSON); err != nil {
-		return status.Error(codes.InvalidArgument, "invalid provider config: "+err.Error())
+		c.hideError = true
+		return nil, status.Error(codes.InvalidArgument, "invalid provider config: "+err.Error())
 	}
-	return nil
+	return metadata.NewIncomingContext(ctx, metadata.MD{}), nil
 }
 
 // authorize calls the provider's Authorize, if any. It returns a gRPC status error.
-func (s *service) authorize(ctx context.Context, req AuthorizeRequest) (err error) {
+func (s *service) authorize(ctx context.Context, req AuthorizeRequest, c *call) (err error) {
 	a, ok := s.provider.(Authorizer)
 	if !ok {
 		return nil
 	}
 	defer func() { err = authorizeToStatus(err) }()
-	defer s.recoverPanic(req.Method, req.RequestID, req.Cluster, &err)
+	defer s.recoverPanic(c, &err)
 	return a.Authorize(ctx, req)
 }
 
 // recoverPanic turns a provider panic into Unavailable. Cache flights run in their own goroutine,
 // so an unrecovered panic there would crash the process. The panic value is not logged: it may
 // hold the config or a credential.
-func (s *service) recoverPanic(method, requestID, cluster string, err *error) {
+func (s *service) recoverPanic(c *call, err *error) {
 	if r := recover(); r != nil {
-		s.log.Error("provider panicked", "method", method, "request_id", requestID, "cluster", cluster)
+		s.log.Error("provider panicked", append([]any{"method", c.method}, c.fields...)...)
 		*err = Unavailable(errors.New("provider panicked"))
 	}
 }
 
-// logCall logs one line per call. Error messages are not logged: they may repeat config values.
-func (s *service) logCall(method, requestID, cluster, triggeredBy string, err error, fromCache bool) {
+// logCall logs one line per call: the request fields only once the caller is authenticated, and
+// the status message unless it is a schema validation message.
+func (s *service) logCall(c *call, err error) {
 	level := slog.LevelInfo
 	if err != nil {
 		level = slog.LevelWarn
 	}
-	s.log.Log(context.Background(), level, "credential provider call",
-		"method", method, "request_id", requestID, "cluster", cluster, "triggered_by", triggeredBy,
-		"code", status.Code(err).String(), "from_cache", fromCache)
+	args := append([]any{"method", c.method}, c.fields...)
+	args = append(args, "code", status.Code(err).String())
+	if err != nil && !c.hideError {
+		args = append(args, "error", status.Convert(err).Message())
+	}
+	if c.fields != nil {
+		args = append(args, "from_cache", c.fromCache)
+	}
+	s.log.Log(context.Background(), level, "credential provider call", args...)
 }

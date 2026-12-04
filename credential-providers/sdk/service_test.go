@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -166,6 +167,66 @@ var _ = Describe("Service", func() {
 		Expect(err.Error()).To(ContainSubstring("not-an-arn-secret-value"))
 		Expect(logs.String()).NotTo(ContainSubstring("not-an-arn-secret-value"))
 		Expect(logs.String()).To(ContainSubstring("InvalidArgument"))
+		Expect(logs.String()).NotTo(ContainSubstring("error="))
+	})
+
+	It("logs the status message of a failed call", func() {
+		provider.getCredential = func(context.Context, CredentialRequest) (Credential, error) {
+			return Credential{}, errors.New("cloud said no")
+		}
+		_, err := svc.GetCredential(ctx, credReq())
+		expectCode(err, codes.Unavailable)
+		Expect(logs.String()).To(ContainSubstring(`error="cloud said no"`))
+	})
+
+	DescribeTable("logs only the method, code and error for a call refused before the caller is authenticated",
+		func(refuse func() context.Context, code, message string) {
+			_, err := svc.GetCredential(refuse(), credReq())
+			Expect(err).To(HaveOccurred())
+			line := logs.String()
+			Expect(line).To(ContainSubstring("method=GetCredential"))
+			Expect(line).To(ContainSubstring("code=" + code))
+			Expect(line).To(ContainSubstring(message))
+			for _, key := range []string{"request_id=", "cluster=", "triggered_by=", "from_cache="} {
+				Expect(line).NotTo(ContainSubstring(key))
+			}
+		},
+		Entry("not leading", func() context.Context { svc.setLeading(false); return ctx }, "Unavailable", `error="not the leader"`),
+		Entry("no token", context.Background, "Unauthenticated", `error="expected exactly one authorization header"`),
+	)
+
+	It("truncates the request fields it logs to 256 bytes", func() {
+		r := credReq()
+		r.RequestId, r.Cluster, r.TriggeredBy = strings.Repeat("r", 1000), strings.Repeat("c", 1000), strings.Repeat("t", 1000)
+		_, err := svc.GetCredential(ctx, r)
+		Expect(err).NotTo(HaveOccurred())
+		for _, c := range []string{"r", "c", "t"} {
+			Expect(logs.String()).To(ContainSubstring(strings.Repeat(c, 256)))
+			Expect(logs.String()).NotTo(ContainSubstring(strings.Repeat(c, 257)))
+		}
+	})
+
+	It("hides the caller's metadata from Authorize and GetCredential", func() {
+		var seen []metadata.MD
+		record := func(c context.Context) {
+			md, _ := metadata.FromIncomingContext(c)
+			seen = append(seen, md)
+		}
+		provider.authorize = func(c context.Context, _ AuthorizeRequest) error {
+			record(c)
+			return nil
+		}
+		good := provider.getCredential
+		provider.getCredential = func(c context.Context, r CredentialRequest) (Credential, error) {
+			record(c)
+			return good(c, r)
+		}
+		_, err := svc.GetCredential(ctx, credReq())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(seen).To(HaveLen(2))
+		for _, md := range seen {
+			Expect(md.Get("authorization")).To(BeEmpty())
+		}
 	})
 
 	It("returns the provider's token and expiry and serves the second call from the cache", func() {
@@ -209,7 +270,9 @@ var _ = Describe("Service", func() {
 		_, err := svc.GetCredential(ctx, credReq())
 		Expect(err).NotTo(HaveOccurred())
 
-		provider.authorize = func(context.Context, AuthorizeRequest) error { return Unavailable(errors.New("allowlist lookup failed")) }
+		provider.authorize = func(context.Context, AuthorizeRequest) error {
+			return Unavailable(errors.New("allowlist lookup failed"))
+		}
 		_, err = svc.GetCredential(ctx, credReq())
 		expectCode(err, codes.Unavailable)
 
