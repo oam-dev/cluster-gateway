@@ -90,4 +90,38 @@ var _ = Describe("Validator", func() {
 		Entry("CEL rule nested under allOf properties", `{"type":"object","properties":{"region":{"type":"string"}},"allOf":[{"properties":{"region":{"x-kubernetes-validations":[{"rule":"false"}]}}}]}`),
 		Entry("CEL rule inside allOf of a property", `{"type":"object","properties":{"region":{"type":"string","allOf":[{"x-kubernetes-validations":[{"rule":"false"}]}]}}}`),
 	)
+
+	DescribeTable("Compile rejects keywords it would not enforce",
+		func(schema, want string) {
+			_, err := Compile([]byte(schema))
+			Expect(err).To(MatchError(ContainSubstring(want)))
+		},
+		Entry("misspelt x-kubernetes-validation at the root",
+			`{"type":"object","x-kubernetes-validation":[{"rule":"false"}]}`, `"x-kubernetes-validation"`),
+		Entry("misspelt x-kubernetes-validation inside a property",
+			`{"type":"object","properties":{"region":{"type":"string","x-kubernetes-validation":[{"rule":"false"}]}}}`, `"x-kubernetes-validation"`),
+		// JSONSchemaProps has no const field, so const is an unknown keyword.
+		Entry("const", `{"type":"object","properties":{"region":{"type":"string","const":"us-east-1"}}}`, `"const"`),
+		Entry("unknown keyword under items", `{"type":"object","properties":{"l":{"type":"array","items":{"type":"string","bogus":1}}}}`, `"bogus"`),
+		Entry("unknown keyword under an items array", `{"type":"object","properties":{"l":{"type":"array","items":[{"type":"string","bogus":1}]}}}`, `"bogus"`),
+		Entry("unknown keyword under additionalProperties", `{"type":"object","additionalProperties":{"type":"string","bogus":1}}`, `"bogus"`),
+		Entry("unknown keyword under allOf", `{"type":"object","allOf":[{"bogus":1}]}`, `"bogus"`),
+		Entry("unknown keyword under not", `{"type":"object","not":{"bogus":1}}`, `"bogus"`),
+		Entry("unknown keyword under patternProperties", `{"type":"object","patternProperties":{"^a":{"bogus":1}}}`, `"bogus"`),
+		Entry("unknown keyword under definitions", `{"type":"object","definitions":{"a":{"bogus":1}}}`, `"bogus"`),
+		Entry("unknown keyword under dependencies", `{"type":"object","dependencies":{"a":{"bogus":1}}}`, `"bogus"`),
+		Entry("a rule using oldSelf",
+			`{"type":"object","properties":{"region":{"type":"string","x-kubernetes-validations":[{"rule":"self == oldSelf"}]}}}`, "oldSelf"),
+		Entry("a messageExpression using oldSelf",
+			`{"type":"object","properties":{"region":{"type":"string"}},"x-kubernetes-validations":[{"rule":"self.region != 'x'","messageExpression":"'was ' + string(oldSelf.region)"}]}`, "oldSelf"),
+	)
+
+	It("still compiles a schema that uses every structural keyword", func() {
+		_, err := Compile([]byte(`{"type":"object","properties":{
+		  "l":{"type":"array","items":{"type":"string"}},
+		  "m":{"type":"object","additionalProperties":{"type":"string"}},
+		  "b":{"type":"object","additionalProperties":false},
+		  "d":{"type":"string","default":"x","enum":["x","y"],"example":"x","x-kubernetes-validations":[{"rule":"self != 'z'","messageExpression":"'bad ' + self"}]}}}`))
+		Expect(err).NotTo(HaveOccurred())
+	})
 })

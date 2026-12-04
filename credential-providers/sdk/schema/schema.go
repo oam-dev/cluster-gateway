@@ -8,8 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
+	"slices"
 	"sort"
+	"strings"
 
+	celgo "github.com/google/cel-go/cel"
+	celast "github.com/google/cel-go/common/ast"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
@@ -30,10 +36,18 @@ type Validator struct {
 }
 
 // Compile parses an OpenAPI v3 schema whose root type is object and compiles its CEL rules.
+// It fails on a keyword it would not enforce: an unknown key at any depth, or a CEL rule using oldSelf.
 func Compile(schemaJSON []byte) (*Validator, error) {
 	var v1 apiextensionsv1.JSONSchemaProps
 	if err := json.Unmarshal(schemaJSON, &v1); err != nil {
 		return nil, fmt.Errorf("parse schema: %w", err)
+	}
+	var raw any
+	if err := json.Unmarshal(schemaJSON, &raw); err != nil {
+		return nil, fmt.Errorf("parse schema: %w", err)
+	}
+	if err := checkKeys(raw, field.NewPath("schema")); err != nil {
+		return nil, err
 	}
 	if v1.Type != "object" {
 		return nil, fmt.Errorf("schema root type must be object, got %q", v1.Type)
@@ -80,6 +94,12 @@ func compileRules(s *structuralschema.Structural, path *field.Path) error {
 			return fmt.Errorf("%s: CEL messageExpression %d: %s", path.Child("x-kubernetes-validations"), i, r.MessageExpressionError.Detail)
 		}
 	}
+	// There is never an old object here, so a rule using oldSelf would never run.
+	for i, r := range s.XValidations {
+		if usesOldSelf(r.Rule) || usesOldSelf(r.MessageExpression) {
+			return fmt.Errorf("%s: CEL rule %d uses oldSelf, which is not supported", path.Child("x-kubernetes-validations"), i)
+		}
+	}
 	for _, k := range sortedKeys(s.Properties) {
 		p := s.Properties[k]
 		if err := compileRules(&p, path.Child("properties", k)); err != nil {
@@ -96,6 +116,86 @@ func compileRules(s *structuralschema.Structural, path *field.Path) error {
 	}
 	return nil
 }
+
+// schemaKeys are the keys JSONSchemaProps knows; json.Unmarshal silently drops any other.
+var schemaKeys = func() map[string]bool {
+	keys := map[string]bool{}
+	t := reflect.TypeFor[apiextensionsv1.JSONSchemaProps]()
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		keys[name] = true
+	}
+	return keys
+}()
+
+// checkKeys rejects unknown keys in the schema v and in every schema nested in it. It walks the raw
+// JSON because items, additionalProperties and friends decode with their own json.Unmarshal, so
+// DisallowUnknownFields on the root would not reach them.
+func checkKeys(v any, path *field.Path) error {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil // a boolean or a list of names where a schema may also appear
+	}
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if !schemaKeys[k] {
+			return fmt.Errorf("%s: unknown schema keyword %q", path, k)
+		}
+	}
+	// Each of these holds a schema or a list of schemas.
+	for _, k := range []string{"items", "additionalProperties", "additionalItems", "allOf", "anyOf", "oneOf", "not"} {
+		if err := checkKeysIn(m[k], path.Child(k)); err != nil {
+			return err
+		}
+	}
+	// Each of these maps names to a schema (or, for dependencies, a list of names).
+	for _, k := range []string{"properties", "patternProperties", "definitions", "dependencies"} {
+		named, _ := m[k].(map[string]any)
+		for _, name := range slices.Sorted(maps.Keys(named)) {
+			if err := checkKeysIn(named[name], path.Child(k, name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkKeysIn(v any, path *field.Path) error {
+	list, ok := v.([]any)
+	if !ok {
+		return checkKeys(v, path)
+	}
+	for i, e := range list {
+		if err := checkKeys(e, path.Index(i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// usesOldSelf reports whether the CEL expression refers to oldSelf. It is called only after the
+// expression compiled.
+func usesOldSelf(expr string) bool {
+	if expr == "" {
+		return false
+	}
+	ast, iss := oldSelfEnv.Parse(expr)
+	if iss.Err() != nil {
+		return false
+	}
+	found := false
+	celast.PreOrderVisit(ast.NativeRep().Expr(), celast.NewExprVisitor(func(e celast.Expr) {
+		found = found || (e.Kind() == celast.IdentKind && e.AsIdent() == cel.OldScopedVarName)
+	}))
+	return found
+}
+
+var oldSelfEnv = func() *celgo.Env {
+	env, err := celgo.NewEnv()
+	if err != nil {
+		panic(err)
+	}
+	return env
+}()
 
 func junctorHasRules(v *structuralschema.ValueValidation) bool {
 	if v == nil {
