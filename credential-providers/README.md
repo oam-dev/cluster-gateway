@@ -18,7 +18,7 @@ This module is the contract and the SDK for credential providers. A credential p
 | `examples/fake` | A fake provider backed by an in-memory cloud. Use it as a starting point. |
 | `conformance` | Ginkgo specs that check a provider against what cluster-gateway relies on. |
 
-Only `sdk` imports the packages under `sdk/`. They do not import `sdk` or each other. Nothing in the module depends on a cloud SDK. A test at the module root checks both rules.
+The packages under `sdk/` do not import `sdk` or each other. `sdk` imports all of them, and `conformance` imports `sdk/auth`, `sdk/cache`, `sdk/leader` and `sdk/registration` for its fake cluster and its checks. Nothing in the module depends on a cloud SDK. A test at the module root checks both rules.
 
 ## Writing a provider
 
@@ -47,7 +47,7 @@ type HealthChecker interface {
 }
 ```
 
-A `Credential` holds either `Token`, or `ClientCertPEM` and `ClientKeyPEM`, never both. Set `Expiration`. A credential without one is not cached.
+A `Credential` holds either `Token`, or `ClientCertPEM` and `ClientKeyPEM`, never both. Set `Expiration`. A credential without one is not cached. A malformed credential (neither a token nor a certificate, both, a certificate without its key, or one that has already expired) is not returned: the caller gets `Unavailable`.
 
 Mark errors so the SDK returns the right gRPC code:
 
@@ -100,8 +100,8 @@ func main() {
 
 - **Keep secrets out of error text.** The text of an error you return goes to the caller as the gRPC status message. It must never contain a credential or a secret.
 - **Log through `slog.Default()`** or the standard `log` package. The conformance suite's log check only sees those.
-- **Honour the context in `HealthChecker.Check`.** The SDK stops waiting for a check when the leader term ends, but a `Check` that ignores its context keeps running, even after `Run` returns.
-- **`Authorizer.Authorize` runs on every call**, including calls answered from the cache. An error it returns that is not marked `Unavailable` or `InvalidConfig` is a refusal: the caller gets `PermissionDenied`. Any error from `Authorize` on a `GetCredential` call also drops the cached credential.
+- **`HealthChecker.Check` must return within the health check interval and honour its context.** Its context ends at that deadline or when the leader term ends. A `Check` that has not returned by the deadline counts as failed: health is `NOT_SERVING`, the SDK logs `health check timed out`, and a later `Check` can recover. Its late result is ignored, but a `Check` that ignores its context keeps running, even after `Run` returns.
+- **`Authorizer.Authorize` runs on every call**, including calls answered from the cache. An error it returns that is not marked `Unavailable` or `InvalidConfig` is a refusal: the caller gets `PermissionDenied`. A refusal on a `GetCredential` call also drops the cached credential; an `Unavailable` or `InvalidConfig` error keeps it.
 - **An unmarked error from `GetCredential` is treated as temporary.** The caller gets `Unavailable`. If a cached credential for the same cluster and config exists, it is served instead until 30 seconds before it expires.
 - **Credentials must expire, and live longer than 60 seconds,** for the conformance suite. The suite checks stale serving, which needs more than twice the SDK's 30-second stale margin.
 - **The lease duration must be at least 1 second.** Kubernetes stores it in whole seconds. `Run` rejects a shorter one at startup.
@@ -126,10 +126,10 @@ func main() {
 | `LeaseDuration` | `--leader-elect-lease-duration` | 15s | At least 1s. |
 | `RenewDeadline` | `--leader-elect-renew-deadline` | 10s | Must be shorter than the lease duration. |
 | `RetryPeriod` | `--leader-elect-retry-period` | 2s | Also the retry interval for writing the registration Secret. |
-| `HealthCheckInterval` | `--health-check-interval` | 30s | How often `HealthChecker.Check` runs on the leader. |
+| `HealthCheckInterval` | `--health-check-interval` | 30s | How often `HealthChecker.Check` runs on the leader, and the deadline of each `Check`. |
 | `ExtraRegistrationData` | none | none | Extra keys for the registration Secret. The SDK's own keys are reserved. |
 
-`KubeClient`, `Clock`, `Logger`, `Listener` and `HealthListener` are seams for tests and the conformance suite. Leave them nil in production. By default the SDK logs JSON to stderr and uses the in-cluster Kubernetes client.
+`KubeClient`, `Clock`, `Logger`, `Listener` and `HealthListener` are seams for tests and the conformance suite. Leave them nil in production. By default the SDK uses the in-cluster Kubernetes client and logs to `slog.Default()`, the same logger the packages under `sdk/` use. To log JSON, set the default in `main`, for example `slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))`.
 
 ## Ports and health
 
@@ -151,6 +151,8 @@ readinessProbe:
 Run the provider in the namespace where cluster-gateway reads cluster Secrets. The registration Secret `cluster-credential-provider-<name>` is written there, with the label `cluster.core.oam.dev/cluster-credential-provider: <name>`, and is owned by the provider's Deployment.
 
 Set `DEPLOYMENT_NAME` and `POD_NAME` in the container, for example with the downward API for `POD_NAME`.
+
+The caller must present a service account token whose audience is `cluster-gateway.cluster.core.oam.dev/credential-provider/<name>`. The provider checks it with a TokenReview for that audience and admits only `--allowed-caller`.
 
 On shutdown the gRPC servers stop within 5 seconds. `Run` can take up to the renew deadline to return, because it hands the Lease back. Set `terminationGracePeriodSeconds` above both. The Kubernetes default of 30 seconds covers the default 10-second renew deadline.
 
@@ -236,7 +238,7 @@ type FakeCloud interface {
 }
 ```
 
-Your provider must take every expiry it computes from the clock the suite passes in.
+Your provider must take every expiry it computes from the clock the suite passes in. `Refuse` and `MakeUnavailable` may also make your `Check` fail: the suite runs `Check` once when the provider starts leading and does not rely on health while the cloud is down. The suite sends `Harness.Endpoint` as the endpoint of every `GetCredential` call, so an `Authorize` that checks the endpoint can allow it. It captures `slog.Default()` and the `log` package before it calls your factory.
 
 Add a Ginkgo suite to a package of yours, then call `conformance.Describe` at the top level of a `_test.go` file in that package. `conformance/conformance_test.go` runs the suite against the fake provider:
 
@@ -249,6 +251,7 @@ var _ = conformance.Describe(func(clk clock.Clock) conformance.Harness {
 		ValidConfig:   []byte(`{"clusterName":"spoke-a"}`),
 		InvalidConfig: []byte(`{"clusterName":""}`),
 		Cluster:       "spoke-a",
+		Endpoint:      "https://spoke-a.fake.invalid",
 	}
 })
 ```
