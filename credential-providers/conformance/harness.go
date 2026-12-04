@@ -13,7 +13,9 @@ type FakeCloud interface {
 	Refuse()          // the next cloud calls are refused
 	MakeUnavailable() // the next cloud calls fail as unavailable
 	Reset()           // back to normal
-	Calls() int       // number of credential mints so far
+	// Calls returns the number of credential mints the cloud was asked for so far, failed ones
+	// included. The specs only compare it where every mint succeeds or none reaches the cloud.
+	Calls() int
 }
 
 // Harness is one provider under test, with its fake cloud and sample configs.

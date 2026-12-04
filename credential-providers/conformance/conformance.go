@@ -64,6 +64,7 @@ func Describe(f Factory) bool {
 			client    *k8sfake.Clientset
 			logs      *logBuffer
 			lis       *bufconn.Listener
+			healthLis *bufconn.Listener
 			health    func() healthpb.HealthCheckResponse_ServingStatus
 			conn      *grpc.ClientConn
 			describer sdk.Describer
@@ -96,11 +97,11 @@ func Describe(f Factory) bool {
 			describer, _ = h.Provider.(sdk.Describer)
 			client = newClient()
 			logs = &logBuffer{}
+			lis, healthLis = bufconn.Listen(1<<20), bufconn.Listen(1<<20)
+			health = healthOf(dial(healthLis, insecure.NewCredentials()))
 		})
 
 		ginkgo.JustBeforeEach(func() {
-			lis = bufconn.Listen(1 << 20)
-			healthLis := bufconn.Listen(1 << 20)
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
 			go func() {
@@ -124,7 +125,6 @@ func Describe(f Factory) bool {
 				cancel()
 				Eventually(done).WithTimeout(10 * time.Second).Should(Receive(BeNil()))
 			})
-			health = healthOf(dial(healthLis, insecure.NewCredentials()))
 		})
 
 		ginkgo.Context("while leading", func() {
@@ -196,10 +196,14 @@ func Describe(f Factory) bool {
 				_, err := get()
 				Expect(status.Code(err)).To(Equal(codes.PermissionDenied))
 
+				// Had the refusal not dropped the entry, the first credential would be served stale here.
 				h.Cloud.Reset()
-				before := h.Cloud.Calls()
-				mustGet()
-				Expect(h.Cloud.Calls()).To(BeNumerically(">", before), "the old credential must not be served")
+				h.Cloud.MakeUnavailable()
+				_, err = get()
+				Expect(status.Code(err)).To(Equal(codes.Unavailable), "the refused credential must not be served stale")
+
+				h.Cloud.Reset()
+				Expect(proto.Equal(mustGet(), first)).To(BeFalse(), "a new credential is minted")
 			})
 
 			ginkgo.It("ServesStaleWhileUnavailable", func() {
@@ -245,19 +249,39 @@ func Describe(f Factory) bool {
 			})
 		})
 
-		ginkgo.It("RegistersBeforeServing", func() {
-			Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
-			s := registrationSecret(client)
-			Expect(s.Labels).To(HaveKeyWithValue(registration.LabelProvider, providerName))
-			Expect(s.Labels).NotTo(HaveKey(registration.LabelCredentialType))
-			for _, k := range []string{
-				registration.KeyEndpoint, registration.KeyCA, registration.KeyProtocolVersions, registration.KeyCapabilities, registration.KeySchema,
-			} {
-				Expect(s.Data).To(HaveKeyWithValue(k, Not(BeEmpty())))
-			}
-			Expect(s.OwnerReferences).To(ContainElement(SatisfyAll(
-				HaveField("Kind", "Deployment"), HaveField("Name", deploymentName), HaveField("UID", deploymentUID),
-			)))
+		ginkgo.Context("registering", func() {
+			var healthAtFirstWrite chan healthpb.HealthCheckResponse_ServingStatus
+
+			ginkgo.BeforeEach(func() {
+				healthAtFirstWrite = make(chan healthpb.HealthCheckResponse_ServingStatus, 1)
+				var once sync.Once
+				for _, verb := range []string{"create", "update"} {
+					client.PrependReactor(verb, "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+						s := action.(interface{ GetObject() runtime.Object }).GetObject().(*corev1.Secret)
+						if s.Name == registration.SecretName(providerName) {
+							once.Do(func() { healthAtFirstWrite <- health() })
+						}
+						return false, nil, nil
+					})
+				}
+			})
+
+			ginkgo.It("RegistersBeforeServing", func() {
+				Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
+				Expect(healthAtFirstWrite).To(Receive(Equal(healthpb.HealthCheckResponse_NOT_SERVING)),
+					"health must report NOT_SERVING while the registration Secret is first written")
+				s := registrationSecret(client)
+				Expect(s.Labels).To(HaveKeyWithValue(registration.LabelProvider, providerName))
+				Expect(s.Labels).NotTo(HaveKey(registration.LabelCredentialType))
+				for _, k := range []string{
+					registration.KeyEndpoint, registration.KeyCA, registration.KeyProtocolVersions, registration.KeyCapabilities, registration.KeySchema,
+				} {
+					Expect(s.Data).To(HaveKeyWithValue(k, Not(BeEmpty())))
+				}
+				Expect(s.OwnerReferences).To(ContainElement(SatisfyAll(
+					HaveField("Kind", "Deployment"), HaveField("Name", deploymentName), HaveField("UID", deploymentUID),
+				)))
+			})
 		})
 
 		ginkgo.Context("on standby", func() {
@@ -341,7 +365,7 @@ func healthOf(conn *grpc.ClientConn) func() healthpb.HealthCheckResponse_Serving
 	return func() healthpb.HealthCheckResponse_ServingStatus {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		resp, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
+		resp, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
 		if err != nil {
 			return healthpb.HealthCheckResponse_UNKNOWN
 		}
