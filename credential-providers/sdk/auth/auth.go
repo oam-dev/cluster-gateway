@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	authnv1 "k8s.io/api/authentication/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
@@ -32,7 +33,8 @@ func New(client kubernetes.Interface, audience, allowedCaller string) *Authentic
 }
 
 // Authenticate reads the gRPC metadata from ctx. It returns a gRPC status error.
-// Error messages are fixed strings so the bearer token never leaks into them.
+// Error messages are fixed strings, plus the API reason when the TokenReview call fails, so the
+// bearer token never leaks into them.
 func (a *Authenticator) Authenticate(ctx context.Context) error {
 	md, _ := metadata.FromIncomingContext(ctx)
 	values := md.Get("authorization")
@@ -48,7 +50,12 @@ func (a *Authenticator) Authenticate(ctx context.Context) error {
 		Spec: authnv1.TokenReviewSpec{Token: token, Audiences: []string{a.audience}},
 	}, metav1.CreateOptions{})
 	if err != nil {
-		return status.Error(codes.Unavailable, "token review failed")
+		// Only the API reason (for example Forbidden): err.Error() may repeat the token.
+		reason := string(apierrors.ReasonForError(err))
+		if reason == "" {
+			reason = "unknown"
+		}
+		return status.Error(codes.Unavailable, "token review failed: "+reason)
 	}
 	s := review.Status
 	if !s.Authenticated || s.User.Username != a.allowedCaller || !slices.Contains(s.Audiences, a.audience) {

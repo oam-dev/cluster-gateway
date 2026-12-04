@@ -7,7 +7,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	authnv1 "k8s.io/api/authentication/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -110,8 +112,16 @@ var _ = Describe("Authenticator", func() {
 		Entry("two authorization values", ctxWithMD("Bearer "+token, "Bearer "+token)),
 	)
 
-	It("returns Unavailable when the TokenReview call fails", func() {
-		replyErr = errors.New("connection refused while reviewing " + token)
-		expectCode(authn.Authenticate(ctxWithMD("Bearer "+token)), codes.Unavailable)
-	})
+	DescribeTable("returns Unavailable with the safe reason when the TokenReview call fails",
+		func(err error, message string) {
+			replyErr = err
+			got := authn.Authenticate(ctxWithMD("Bearer " + token))
+			expectCode(got, codes.Unavailable)
+			Expect(status.Convert(got).Message()).To(Equal(message))
+		},
+		Entry("a plain error", errors.New("connection refused while reviewing "+token), "token review failed: unknown"),
+		Entry("an API error whose text holds the token",
+			apierrors.NewForbidden(schema.GroupResource{Group: "authentication.k8s.io", Resource: "tokenreviews"}, "", errors.New("token "+token+" may not create")),
+			"token review failed: Forbidden"),
+	)
 })
