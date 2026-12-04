@@ -8,7 +8,9 @@ import (
 	"github.com/kubevela/cluster-credential-providers/sdk"
 )
 
-// FakeCloud is the provider's cloud, controlled by the specs.
+// FakeCloud is the provider's cloud, controlled by the specs. Refuse and MakeUnavailable may
+// also make the provider's HealthChecker.Check fail; the suite does not rely on health while
+// the cloud is down.
 type FakeCloud interface {
 	Refuse()          // the next cloud calls are refused
 	MakeUnavailable() // the next cloud calls fail as unavailable
@@ -28,6 +30,9 @@ type Harness struct {
 	ValidConfig   []byte // passes the provider's schema
 	InvalidConfig []byte // fails it
 	Cluster       string
+	// Endpoint is the spoke cluster's API server URL. The suite sends it in every GetCredential
+	// call, so a provider that checks the endpoint in Authorize can allow it.
+	Endpoint string
 }
 
 // Factory builds a fresh provider. The provider must use clk for every expiry it computes.

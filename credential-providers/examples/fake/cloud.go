@@ -50,6 +50,13 @@ func (c *Cloud) SetIdentityBroken(broken bool) { c.set(func() { c.identityBroken
 // Deny makes the cloud deny every call for cluster.
 func (c *Cloud) Deny(cluster string) { c.set(func() { c.denied[cluster] = true }) }
 
+// Failing reports whether Refuse or MakeUnavailable is in effect.
+func (c *Cloud) Failing() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failure() != nil
+}
+
 // Calls returns the number of credential mints asked of the cloud, failed ones included.
 func (c *Cloud) Calls() int {
 	c.mu.Lock()

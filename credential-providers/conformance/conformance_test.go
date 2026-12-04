@@ -15,5 +15,6 @@ var _ = conformance.Describe(func(clk clock.Clock) conformance.Harness {
 		ValidConfig:   []byte(`{"clusterName":"spoke-a"}`),
 		InvalidConfig: []byte(`{"clusterName":""}`),
 		Cluster:       "spoke-a",
+		Endpoint:      "https://spoke-a.fake.invalid",
 	}
 })

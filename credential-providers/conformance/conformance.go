@@ -55,6 +55,8 @@ const (
 	otherCallerToken   = "other-caller-token"
 	wrongAudienceToken = "wrong-audience-token"
 	leaderWait         = 5 * time.Second // bounds the real-time leader election waits
+	// healthCheckInterval is far beyond any clock movement a spec makes.
+	healthCheckInterval = 1000 * time.Hour
 )
 
 // Describe registers the conformance specs as a Ginkgo container. Call it at the top level
@@ -77,7 +79,7 @@ func Describe(f Factory) bool {
 			ctx, cancel := context.WithTimeout(withToken(token), 5*time.Second)
 			defer cancel()
 			return v1alpha1.NewCredentialProviderClient(c).GetCredential(ctx, &v1alpha1.CredentialRequest{
-				Cluster: h.Cluster, ConfigJson: config, RequestId: "conformance",
+				Cluster: h.Cluster, ConfigJson: config, Endpoint: h.Endpoint, RequestId: "conformance",
 			})
 		}
 		get := func() (*v1alpha1.Credential, error) { return getCredential(conn, goodToken, h.ValidConfig) }
@@ -117,11 +119,14 @@ func Describe(f Factory) bool {
 					LeaseDuration:  time.Second,
 					RenewDeadline:  400 * time.Millisecond,
 					RetryPeriod:    100 * time.Millisecond,
-					KubeClient:     client,
-					Clock:          clk,
-					Logger:         slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-					Listener:       lis,
-					HealthListener: healthLis,
+					// Check runs once at the start of the term, never again during a spec: a provider
+					// whose Check needs its cloud would otherwise report NOT_SERVING while it is down.
+					HealthCheckInterval: healthCheckInterval,
+					KubeClient:          client,
+					Clock:               clk,
+					Logger:              slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+					Listener:            lis,
+					HealthListener:      healthLis,
 				})
 			}()
 			ginkgo.DeferCleanup(func() {
@@ -204,8 +209,8 @@ func Describe(f Factory) bool {
 				h.Cloud.MakeUnavailable()
 				_, err = get()
 				Expect(status.Code(err)).To(Equal(codes.Unavailable), "the refused credential must not be served stale")
-				Expect(health()).To(Equal(healthpb.HealthCheckResponse_SERVING), "still leading, so Unavailable came from the cloud")
 
+				// A call that succeeds proves the pod still leads, so Unavailable came from the cloud.
 				h.Cloud.Reset()
 				Expect(proto.Equal(mustGet(), first)).To(BeFalse(), "a new credential is minted")
 			})
@@ -221,7 +226,10 @@ func Describe(f Factory) bool {
 				clk.SetTime(first.GetExpiration().AsTime().Add(-29 * time.Second))
 				_, err := get()
 				Expect(status.Code(err)).To(Equal(codes.Unavailable))
-				Expect(health()).To(Equal(healthpb.HealthCheckResponse_SERVING), "still leading, so Unavailable came from the stale cutoff")
+
+				// A call that succeeds proves the pod still leads, so Unavailable came from the stale cutoff.
+				h.Cloud.Reset()
+				Expect(proto.Equal(mustGet(), first)).To(BeFalse(), "a new credential is minted")
 			})
 
 			ginkgo.It("DescribeHonoursMaxAge", func() {
