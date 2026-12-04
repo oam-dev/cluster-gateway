@@ -24,18 +24,22 @@ type config struct {
 	ClusterName string `json:"clusterName"`
 }
 
-// Provider issues tokens from a fake Cloud.
+// Provider issues tokens from a fake Cloud. A token carries the config's clusterName, while
+// Cloud.Deny keys on the request's Cluster.
 type Provider struct {
 	Cloud     *Cloud
 	TokenLife time.Duration // default 14m
 }
 
+// NewProvider returns a Provider on cloud whose tokens live 14 minutes.
 func NewProvider(cloud *Cloud) *Provider {
 	return &Provider{Cloud: cloud, TokenLife: 14 * time.Minute}
 }
 
+// Schema returns the Schema constant.
 func (p *Provider) Schema() []byte { return []byte(Schema) }
 
+// GetCredential mints a token for the config's clusterName.
 func (p *Provider) GetCredential(_ context.Context, req sdk.CredentialRequest) (sdk.Credential, error) {
 	cfg, err := parse(req.ConfigJSON)
 	if err != nil {
@@ -48,6 +52,7 @@ func (p *Provider) GetCredential(_ context.Context, req sdk.CredentialRequest) (
 	return sdk.Credential{Token: token, Expiration: expiry}, nil
 }
 
+// DescribeCluster describes the config's cluster with the cloud's CA.
 func (p *Provider) DescribeCluster(_ context.Context, req sdk.DescribeRequest) (sdk.ClusterDescription, error) {
 	cfg, err := parse(req.ConfigJSON)
 	if err != nil {
@@ -64,6 +69,7 @@ func (p *Provider) DescribeCluster(_ context.Context, req sdk.DescribeRequest) (
 	}, nil
 }
 
+// Authorize refuses a cluster passed to Cloud.Deny.
 func (p *Provider) Authorize(_ context.Context, req sdk.AuthorizeRequest) error {
 	if p.Cloud.isDenied(req.Cluster) {
 		return sdk.PermissionDenied(fmt.Errorf("cluster %q is denied", req.Cluster))
@@ -71,6 +77,7 @@ func (p *Provider) Authorize(_ context.Context, req sdk.AuthorizeRequest) error 
 	return nil
 }
 
+// Check fails while the cloud's identity is broken (Cloud.SetIdentityBroken).
 func (p *Provider) Check(context.Context) error { return p.Cloud.checkIdentity() }
 
 func parse(configJSON []byte) (config, error) {

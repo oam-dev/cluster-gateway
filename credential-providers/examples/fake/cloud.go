@@ -30,6 +30,7 @@ type Cloud struct {
 	describeCalls  int
 }
 
+// NewCloud returns a Cloud that takes every expiry from clk.
 func NewCloud(clk clock.Clock) *Cloud {
 	return &Cloud{clk: clk, denied: map[string]bool{}}
 }
@@ -43,11 +44,13 @@ func (c *Cloud) MakeUnavailable() { c.set(func() { c.unavailable = true }) }
 // Reset ends Refuse and MakeUnavailable.
 func (c *Cloud) Reset() { c.set(func() { c.refused, c.unavailable = false, false }) }
 
+// SetCA sets the CA that DescribeCluster returns.
 func (c *Cloud) SetCA(pem []byte) { c.set(func() { c.ca = pem }) }
 
+// SetIdentityBroken makes Check fail while broken is true.
 func (c *Cloud) SetIdentityBroken(broken bool) { c.set(func() { c.identityBroken = broken }) }
 
-// Deny makes the cloud deny every call for cluster.
+// Deny makes Authorize refuse every call for cluster. The cloud itself does not consult it.
 func (c *Cloud) Deny(cluster string) { c.set(func() { c.denied[cluster] = true }) }
 
 // Failing reports whether Refuse or MakeUnavailable is in effect.
