@@ -75,7 +75,9 @@ func (s *service) GetCredential(ctx context.Context, r *v1alpha1.CredentialReque
 		Method: MethodGetCredential, Cluster: req.Cluster, ConfigJSON: req.ConfigJSON,
 		Endpoint: req.Endpoint, RequestID: req.RequestID, TriggeredBy: req.TriggeredBy,
 	}); err != nil {
-		s.creds.Drop(key)
+		if status.Code(err) == codes.PermissionDenied {
+			s.creds.Drop(key) // only a refusal drops; stale-serve needs the entry through an outage
+		}
 		return nil, err
 	}
 	cred, fromCache, err := s.creds.Get(ctx, key, func(mctx context.Context) (c Credential, _ time.Time, err error) {
