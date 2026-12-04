@@ -10,9 +10,9 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"os"
-	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -91,9 +91,9 @@ func leafDER(set pemSet) []byte {
 var _ = Describe("NewFromFiles", func() {
 	const poll = 20 * time.Millisecond
 	var (
-		dir                      string
+		dir                       string
 		certFile, keyFile, caFile string
-		version                  int
+		version                   int
 	)
 
 	// publish writes set into a fresh directory and atomically repoints the
