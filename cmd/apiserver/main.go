@@ -141,6 +141,7 @@ func newCommand() *cobra.Command {
 	config.AddProxyAuthorizationFlags(flags)
 	config.AddUserAgentFlags(flags)
 	config.AddClusterGatewayProxyConfig(flags)
+	config.AddProviderFlags(flags)
 	flags.BoolVarP(&options.OCMIntegration, "ocm-integration", "", false,
 		"Enabling OCM integration, reading cluster CA and api endpoint from managed "+
 			"cluster.")
@@ -167,6 +168,9 @@ func runServer(ctx context.Context, o *genericoptions.RecommendedOptions) error 
 		return err
 	}
 	if err := config.ValidateClusterProxy(); err != nil {
+		return err
+	}
+	if err := config.ValidateProvider(); err != nil {
 		return err
 	}
 	if err := clusterv1alpha1.LoadGlobalClusterGatewayProxyConfig(); err != nil {
