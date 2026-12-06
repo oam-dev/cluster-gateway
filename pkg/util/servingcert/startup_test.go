@@ -134,6 +134,28 @@ var _ = Describe("Startup", func() {
 		Expect(Covers(updated.Spec.CABundle, stored.Data[CAKey])).To(BeTrue())
 	})
 
+	It("keeps trusting both the Secret's CA and the APIService's CA when the Secret's CA has no key", func() {
+		now := time.Now()
+		trusted, err := Generate(gatewayService.Hosts(), now.Add(-time.Hour), now.Add(ServingValidity))
+		Expect(err).NotTo(HaveOccurred())
+		keyless, err := Generate(gatewayService.Hosts(), now.Add(-time.Hour), now.Add(ServingValidity))
+		Expect(err).NotTo(HaveOccurred())
+		live := apiService()
+		live.Spec.InsecureSkipTLSVerify = false
+		live.Spec.CABundle = trusted[CAKey]
+		c := newClient(interceptor.Funcs{Create: noCreate}, secretWith(map[string][]byte{CAKey: keyless[CAKey]}), live)
+
+		Expect(run(c)).To(Succeed())
+
+		stored := storedSecret(c)
+		Expect(stored.Data[CAKey]).NotTo(Equal(keyless[CAKey]))
+		Expect(Covers(stored.Data[PreviousCAKey], trusted[CAKey])).To(BeTrue())
+		Expect(Covers(stored.Data[PreviousCAKey], keyless[CAKey])).To(BeTrue())
+		updated := &apiregistrationv1.APIService{}
+		Expect(c.Get(ctx, types.NamespacedName{Name: DefaultAPIServiceName}, updated)).To(Succeed())
+		Expect(Covers(updated.Spec.CABundle, trusted[CAKey])).To(BeTrue())
+	})
+
 	It("says once, at the default level, that it leaves an APIService managed by cert-manager alone", func() {
 		certManagerSkipLogged.Store(false)
 		managed := apiService()

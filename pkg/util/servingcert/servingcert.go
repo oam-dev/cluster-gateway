@@ -101,8 +101,8 @@ func EnsureSecret(ctx context.Context, c client.Client, namespace, name string, 
 	return ensureSecret(ctx, c, namespace, name, svc, nil)
 }
 
-// ensureSecret is EnsureSecret. When it replaces a CA and the Secret holds no CA that is
-// still valid, it keeps trusting the valid CAs in trusted (what clients trust now) instead.
+// ensureSecret is EnsureSecret. When it replaces a CA, it keeps trusting the valid CAs in
+// trusted (what clients trust now) as well as the Secret's old CA.
 func ensureSecret(ctx context.Context, c client.Client, namespace, name string, svc Service, trusted []byte) (*Result, error) {
 	var result *Result
 	isRace := func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }
@@ -157,15 +157,12 @@ func ensureSecret(ctx context.Context, c client.Client, namespace, name string, 
 
 // renew puts a new serving cert into the Secret. If the CA in the Secret is
 // usable, that CA signs the cert. If not, a new CA replaces it and signs the cert,
-// and the old CA, or else trusted, stays trusted for CAOverlap.
+// and the still valid CAs of the old CA and of trusted stay trusted for CAOverlap.
 func renew(secret *corev1.Secret, hosts []string, trusted []byte, now time.Time) error {
 	if secret.Data == nil {
 		secret.Data = map[string][]byte{}
 	}
-	oldCA := secret.Data[CAKey]
-	if len(certsIn(oldCA, now)) == 0 {
-		oldCA = trusted
-	}
+	oldCA := validUnion(now, secret.Data[CAKey], trusted)
 	data := secret.Data
 	if caUsable(data, now) != nil {
 		ca, err := generateCA(hosts[0], now.Add(-time.Hour), now.Add(Validity))
@@ -173,7 +170,7 @@ func renew(secret *corev1.Secret, hosts []string, trusted []byte, now time.Time)
 			return err
 		}
 		data = ca
-		if len(certsIn(oldCA, now)) > 0 {
+		if len(oldCA) > 0 {
 			// Keep trusting the old CA while servers switch to the new cert.
 			secret.Data[PreviousCAKey] = oldCA
 			setAnnotation(secret, PreviousCAUntilAnnotation, now.Add(CAOverlap).Format(time.RFC3339))
@@ -358,6 +355,21 @@ func Covers(trusted, bundle []byte) bool {
 		}
 	}
 	return true
+}
+
+// validUnion returns, as PEM, each cert of the bundles that is valid at now, once.
+func validUnion(now time.Time, bundles ...[]byte) []byte {
+	var out []byte
+	seen := map[string]bool{}
+	for _, bundle := range bundles {
+		for _, c := range certsIn(bundle, now) {
+			if !seen[string(c.Raw)] {
+				seen[string(c.Raw)] = true
+				out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})...)
+			}
+		}
+	}
+	return out
 }
 
 func certsIn(bundle []byte, now time.Time) []*x509.Certificate {
