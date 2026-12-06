@@ -145,3 +145,80 @@ or the cluster configuration for declaring the identity exchange rules, like the
 For global configuration, you need to set up the `--cluster-gateway-proxy-config=<the configuration file path>`
 to enable it. For cluster configuration, you can set the annotation `cluster.core.oam.dev/cluster-gateway-proxy-configuration`
 value to enable the configuration for the requests to the attached cluster.
+
+### Credential providers
+
+A cluster Secret with the credential type `Provider` holds no endpoint, CA or
+token. To proxy a request to such a cluster, the gateway gets the endpoint, the
+CA and a short-lived credential from a credential provider (a separate pod it
+calls over gRPC with TLS), caches them in memory, and proxies the request.
+Nothing the provider returns is written to the cluster.
+
+The Secret names the provider and carries its config as canonical JSON:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: spoke-b
+  namespace: <secret namespace>
+  labels:
+    cluster.core.oam.dev/cluster-credential-type: Provider
+    cluster.core.oam.dev/cluster-endpoint-type: Const
+stringData:
+  provider: aws
+  provider-config: '{"clusterName":"spoke-b","region":"us-west-2","roleArn":"arn:aws:iam::222222222222:role/vela-spoke-b"}'
+```
+
+The fields of `provider-config` are the provider's own and are checked against
+the schema the provider registers before any call. A provider without the
+`describe` capability expects `endpoint` and `caData` (base64 PEM, as in a
+kubeconfig) in its config. `ClusterProxy` is not supported as the endpoint type
+of a `Provider` cluster.
+
+The gateway finds a provider through its registration Secret
+(`cluster-credential-provider-<name>`) in the secret namespace, looked up by the
+label `cluster.core.oam.dev/cluster-credential-provider=<name>`. The gateway
+already reads Secrets there.
+
+Reads of a `ClusterGateway` (get, list, watch) show the credential type only;
+they never call the provider and never return a credential. The provider is
+called only on the proxy path, after the request is authorized.
+
+Endpoints a provider returns must be `https`, come with a CA, and may not
+resolve to a loopback, link-local, unspecified or multicast address (or be
+`localhost`). Private ranges are allowed. The check runs again at dial time
+against every address the name resolves to.
+
+**Turning it on.** The feature gate `ClusterCredentialProviders` is off by
+default. With the chart, set:
+
+```yaml
+featureGate:
+  clusterCredentialProviders: true
+```
+
+This adds `ClusterCredentialProviders=true` to `--feature-gates`, next to any
+other gate the chart sets, and renders a Role and RoleBinding in the release
+namespace that let the gateway's ServiceAccount `create` `serviceaccounts/token`
+for itself only (by resource name). The gateway uses those tokens to
+authenticate to the provider.
+
+**Errors.** A proxied request that cannot be resolved fails with an API
+`Status`; the reason is at `details.causes[0].reason`.
+
+| Cause | HTTP | Reason |
+| --- | --- | --- |
+| Gate off | 503 | `FeatureDisabled` |
+| No registration, more than one, or an incomplete one | 503 | `ProviderNotRegistered` |
+| No shared protocol version, or the provider does not implement the call | 503 | `ProviderIncompatible` |
+| Provider unreachable, timed out, rejected the gateway's token, or the token request failed | 503, `Retry-After: 5` | `ProviderUnavailable` |
+| Provider denied access | 403 | `AccessDenied` |
+| Config fails the schema, provider rejected it, endpoint refused, or no endpoint or CA | 503 | `ConfigInvalid` |
+
+Messages name the provider and carry the provider's own message. They never
+hold a token, key or certificate.
+
+**Not covered yet:** a schedule for describing clusters, CA rotation with a
+retained bundle (and the `CAMismatch` reason), and reporting cloud status on
+the `ClusterGateway` object.
