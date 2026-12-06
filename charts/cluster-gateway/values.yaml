@@ -37,5 +37,3 @@ tls:
   autoGenerateCert: true
   # Bare secret name (not namespaced). The chart creates it empty in secretNamespace; the gateway fills it.
   secretName: cluster-gateway-tls
-  # The APIService whose caBundle the gateway sets; the only APIService it may read and update
-  apiServiceName: v1alpha1.cluster.core.oam.dev

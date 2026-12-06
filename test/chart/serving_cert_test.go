@@ -54,13 +54,13 @@ var _ = Describe("Serving certificate", func() {
 		var objs []unstructured.Unstructured
 		BeforeEach(func() { objs = render(namespace, "") })
 
-		It("passes the Secret, the Service, the APIService and the certificate directory to the gateway", func() {
+		It("passes the Secret, the Service and the certificate directory to the gateway, and leaves the APIService flag at its default", func() {
 			Expect(gatewayArgs(objs)).To(ContainElements(
 				"--cluster-gateway-tls-secret="+secretNamespace+"/cluster-gateway-tls",
 				"--cluster-gateway-service="+namespace+"/gateway-service",
-				"--cluster-gateway-apiservice=v1alpha1.cluster.core.oam.dev",
 				"--cluster-gateway-cert-dir="+servingCertDir,
 			))
+			Expect(gatewayArgs(objs)).NotTo(ContainElement(HavePrefix("--cluster-gateway-apiservice")))
 		})
 
 		It("reports the pod Ready only once the API server serves, so after its certificate is prepared", func() {
@@ -140,18 +140,21 @@ var _ = Describe("Serving certificate", func() {
 		})
 	})
 
-	It("takes the Secret and APIService names from the values, for the flags and the RBAC alike", func() {
-		objs := render(namespace, "tls:\n  autoGenerateCert: true\n  secretName: gateway-serving\n  apiServiceName: v1beta1.cluster.core.oam.dev\n")
+	It("takes the Secret name from the values, for the flag and the RBAC alike", func() {
+		objs := render(namespace, "tls:\n  autoGenerateCert: true\n  secretName: gateway-serving\n")
 
-		Expect(gatewayArgs(objs)).To(ContainElements(
-			"--cluster-gateway-tls-secret="+secretNamespace+"/gateway-serving",
-			"--cluster-gateway-apiservice=v1beta1.cluster.core.oam.dev",
-		))
+		Expect(gatewayArgs(objs)).To(ContainElement("--cluster-gateway-tls-secret=" + secretNamespace + "/gateway-serving"))
 		Expect(one[corev1.Secret](objs, "Secret", "gateway-serving").Namespace).To(Equal(secretNamespace))
 		Expect(find(objs, "Secret", "cluster-gateway-tls")).To(BeEmpty())
 		Expect(one[rbacv1.Role](objs, "Role", servingCertRole).Rules[0].ResourceNames).To(Equal([]string{"gateway-serving"}))
+	})
+
+	It("keeps the APIService name fixed by its group and version, whatever the values say", func() {
+		objs := render(namespace, "tls:\n  autoGenerateCert: true\n  apiServiceName: v1beta1.cluster.core.oam.dev\n")
+
+		Expect(gatewayArgs(objs)).NotTo(ContainElement(HavePrefix("--cluster-gateway-apiservice")))
 		Expect(apiServiceRules(objs)).To(HaveLen(1))
-		Expect(apiServiceRules(objs)[0].ResourceNames).To(Equal([]string{"v1beta1.cluster.core.oam.dev"}))
+		Expect(apiServiceRules(objs)[0].ResourceNames).To(Equal([]string{apiServiceName}))
 	})
 
 	It("renders none of it when tls.autoGenerateCert is false", func() {

@@ -182,12 +182,13 @@ The standalone chart turns this on by default:
 |---|---|---|
 | `tls.autoGenerateCert` | `true` | turn the mode on |
 | `tls.secretName` | `cluster-gateway-tls` | the Secret, in `secretNamespace` |
-| `tls.apiServiceName` | `v1alpha1.cluster.core.oam.dev` | the APIService, for the flag and the RBAC alike |
 
 With the mode on, the chart passes the flags, mounts an `emptyDir` at
 `/var/run/cluster-gateway/serving-cert` (so a read-only root file system
 works), grants the Role `cluster-gateway-serving-cert` (`get`, `update` on the
-Secret by name) and the APIService rule in its ClusterRole, and creates the
+Secret by name) and, in its ClusterRole, `get` and `update` on the APIService
+`v1alpha1.cluster.core.oam.dev` (its name is fixed by the group and version the
+gateway serves), and creates the
 empty Secret unless one already exists. The Secret carries
 `helm.sh/resource-policy: keep`, so upgrades and `helm uninstall` leave it, and
 the CA, in place; delete it by hand after an uninstall. The chart's

@@ -48,7 +48,6 @@ spec:
             {{- if and .Values.tls .Values.tls.autoGenerateCert }}
             - --cluster-gateway-tls-secret={{ .Values.secretNamespace }}/{{ .Values.tls.secretName | default "cluster-gateway-tls" }}
             - --cluster-gateway-service={{ .Release.Namespace }}/gateway-service
-            - --cluster-gateway-apiservice={{ .Values.tls.apiServiceName | default "v1alpha1.cluster.core.oam.dev" }}
             - --cluster-gateway-cert-dir=/var/run/cluster-gateway/serving-cert
             {{- end }}
             {{- with .Values.clusterCredentialProviders }}

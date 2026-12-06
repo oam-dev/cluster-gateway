@@ -53,7 +53,7 @@ rules:
     resources:
       - apiservices
     resourceNames:
-      - {{ .Values.tls.apiServiceName | default "v1alpha1.cluster.core.oam.dev" }}
+      - v1alpha1.cluster.core.oam.dev
     verbs:
       - get
       - update
