@@ -21,6 +21,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/klog/v2"
@@ -266,6 +268,16 @@ var _ = Describe("Resolver", func() {
 		Entry("a value of the wrong type", `{"clusterName":12345678901}`, []string{"config.clusterName"}, "12345678901"),
 		Entry("an unknown key (named only in the detail, which is left out)", `{"clusterName":"spoke","role":"admin-s3cr3t"}`, []string{"schema: config: Invalid value"}, "role"),
 		Entry("two failing keys", `{"clusterName":"","region":["eu-s3cr3t"]}`, []string{"config.clusterName", "config.region"}, "eu-s3cr3t"),
+	)
+
+	DescribeTable("never ends the schema message in an empty list",
+		func(err error, want string) {
+			Expect(fieldErrors(err)).To(Equal(want))
+		},
+		Entry("an aggregate without field errors", utilerrors.NewAggregate([]error{errors.New("oneOf failed: s3cr3t")}), "does not match the provider's schema"),
+		Entry("a field error", utilerrors.NewAggregate([]error{field.Required(field.NewPath("config", "region"), "s3cr3t")}),
+			"does not match the provider's schema: config.region: Required value"),
+		Entry("an error that is not an aggregate", errors.New("s3cr3t"), "is not a JSON object"),
 	)
 
 	It("serves the cache until 80% of the credential's life, then refreshes the credential only", func() {

@@ -94,7 +94,7 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 	}
 	if err := reg.validator.Validate(config); err != nil {
 		return nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider,
-			Message: "provider-config of cluster " + req.Cluster + " does not match the provider's schema: " + fieldErrors(err)}
+			Message: "provider-config of cluster " + req.Cluster + " " + fieldErrors(err)}
 	}
 
 	s, key := slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config)
@@ -148,12 +148,12 @@ func (r *Resolver) Endpoint(req Request) (string, bool) {
 	return e.access.Endpoint, ok
 }
 
-// fieldErrors lists the field paths and error types of a schema error. The values and details are left out:
-// they quote the config.
+// fieldErrors says how a config fails the schema, with the field paths and error types it names. The values
+// and details are left out: they quote the config.
 func fieldErrors(err error) string {
 	var agg utilerrors.Aggregate
 	if !errors.As(err, &agg) {
-		return "the config is not a JSON object"
+		return "is not a JSON object"
 	}
 	parts := make([]string, 0, len(agg.Errors()))
 	for _, err := range agg.Errors() {
@@ -162,7 +162,10 @@ func fieldErrors(err error) string {
 			parts = append(parts, fe.Field+": "+fe.Type.String())
 		}
 	}
-	return strings.Join(parts, ", ")
+	if len(parts) == 0 {
+		return "does not match the provider's schema"
+	}
+	return "does not match the provider's schema: " + strings.Join(parts, ", ")
 }
 
 // load runs once per key at a time. A new entry starts from the cluster's endpoint and CA; a refresh asks
