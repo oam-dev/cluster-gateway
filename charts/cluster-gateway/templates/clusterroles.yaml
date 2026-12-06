@@ -47,12 +47,14 @@ rules:
       - subjectaccessreviews
     verbs:
       - "*"
+  {{- if and .Values.tls .Values.tls.autoGenerateCert }}
   - apiGroups:
       - apiregistration.k8s.io
     resources:
       - apiservices
     resourceNames:
-      - v1alpha1.cluster.core.oam.dev
+      - {{ .Values.tls.apiServiceName | default "v1alpha1.cluster.core.oam.dev" }}
     verbs:
       - get
       - update
+  {{- end }}

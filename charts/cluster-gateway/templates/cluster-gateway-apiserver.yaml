@@ -23,6 +23,10 @@ spec:
         - name: proxy-server-ca
           secret:
             secretName: proxy-server-ca
+        {{- if and .Values.tls .Values.tls.autoGenerateCert }}
+        - name: serving-cert
+          emptyDir: {}
+        {{- end }}
       containers:
         - name: gateway
           image: {{ .Values.image }}:{{ .Values.tag | default (print "v" .Chart.Version) }}
@@ -44,6 +48,8 @@ spec:
             {{- if and .Values.tls .Values.tls.autoGenerateCert }}
             - --cluster-gateway-tls-secret={{ .Values.secretNamespace }}/{{ .Values.tls.secretName | default "cluster-gateway-tls" }}
             - --cluster-gateway-service={{ .Release.Namespace }}/gateway-service
+            - --cluster-gateway-apiservice={{ .Values.tls.apiServiceName | default "v1alpha1.cluster.core.oam.dev" }}
+            - --cluster-gateway-cert-dir=/var/run/cluster-gateway/serving-cert
             {{- end }}
             {{- with .Values.clusterCredentialProviders }}
             {{- if or .tokenRefreshInterval (eq (toString .tokenRefreshInterval) "0") }}
@@ -56,14 +62,20 @@ spec:
             - --ca-retention={{ .caRetention }}
             {{- end }}
             {{- end }}
-          {{ if .Values.ocmIntegration.clusterProxy.enabled }}
+          {{- if or .Values.ocmIntegration.clusterProxy.enabled (and .Values.tls .Values.tls.autoGenerateCert) }}
           volumeMounts:
+            {{- if .Values.ocmIntegration.clusterProxy.enabled }}
             - name: proxy-client
               mountPath: "/etc/tls/"
               readOnly: true
             - name: proxy-server-ca
               mountPath: "/etc/ca/"
               readOnly: true
-            {{ end }}
+            {{- end }}
+            {{- if and .Values.tls .Values.tls.autoGenerateCert }}
+            - name: serving-cert
+              mountPath: /var/run/cluster-gateway/serving-cert
+            {{- end }}
+          {{- end }}
           ports:
             - containerPort: 9443

@@ -1,0 +1,135 @@
+package chart_test
+
+import (
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	. "github.com/onsi/gomega/gstruct"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+const (
+	secretNamespace   = "open-cluster-management-credentials"
+	servingCertRole   = "cluster-gateway-serving-cert"
+	servingCertDir    = "/var/run/cluster-gateway/serving-cert"
+	readerClusterRole = "open-cluster-management:cluster-gateway:managedcluster-reader"
+	certOff           = "tls:\n  autoGenerateCert: false\n"
+)
+
+func gatewayPod(objs []unstructured.Unstructured) corev1.PodSpec {
+	GinkgoHelper()
+	pod := one[appsv1.Deployment](objs, "Deployment", "gateway-deployment").Spec.Template.Spec
+	Expect(pod.Containers).To(HaveLen(1))
+	return pod
+}
+
+func apiServiceRules(objs []unstructured.Unstructured) []rbacv1.PolicyRule {
+	GinkgoHelper()
+	var found []rbacv1.PolicyRule
+	for _, rule := range one[rbacv1.ClusterRole](objs, "ClusterRole", readerClusterRole).Rules {
+		if len(rule.Resources) > 0 && rule.Resources[0] == "apiservices" {
+			found = append(found, rule)
+		}
+	}
+	return found
+}
+
+var _ = Describe("Serving certificate", func() {
+	When("tls.autoGenerateCert is true, the default", func() {
+		var objs []unstructured.Unstructured
+		BeforeEach(func() { objs = render(namespace, "") })
+
+		It("passes the Secret, the Service, the APIService and the certificate directory to the gateway", func() {
+			Expect(gatewayArgs(objs)).To(ContainElements(
+				"--cluster-gateway-tls-secret="+secretNamespace+"/cluster-gateway-tls",
+				"--cluster-gateway-service="+namespace+"/gateway-service",
+				"--cluster-gateway-apiservice=v1alpha1.cluster.core.oam.dev",
+				"--cluster-gateway-cert-dir="+servingCertDir,
+			))
+		})
+
+		It("mounts a writable emptyDir at the certificate directory", func() {
+			pod := gatewayPod(objs)
+			Expect(pod.Volumes).To(ContainElement(MatchFields(IgnoreExtras, Fields{
+				"Name":         Equal("serving-cert"),
+				"VolumeSource": MatchFields(IgnoreExtras, Fields{"EmptyDir": Not(BeNil())}),
+			})))
+			Expect(pod.Containers[0].VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: "serving-cert", MountPath: servingCertDir}))
+		})
+
+		It("renders the empty Secret, which helm template always does because lookup finds nothing, and keeps it", func() {
+			secret := one[corev1.Secret](objs, "Secret", "cluster-gateway-tls")
+			Expect(secret.Namespace).To(Equal(secretNamespace))
+			Expect(secret.Annotations).To(HaveKeyWithValue("helm.sh/resource-policy", "keep"))
+			Expect(secret.Data).To(BeEmpty())
+			Expect(secret.StringData).To(BeEmpty())
+		})
+
+		It("lets the gateway get and update that Secret by name, and nothing else", func() {
+			role := one[rbacv1.Role](objs, "Role", servingCertRole)
+			Expect(role.Namespace).To(Equal(secretNamespace))
+			Expect(role.Rules).To(ConsistOf(rbacv1.PolicyRule{
+				APIGroups:     []string{""},
+				Resources:     []string{"secrets"},
+				ResourceNames: []string{"cluster-gateway-tls"},
+				Verbs:         []string{"get", "update"},
+			}))
+			binding := one[rbacv1.RoleBinding](objs, "RoleBinding", servingCertRole)
+			Expect(binding.Namespace).To(Equal(secretNamespace))
+			Expect(binding.RoleRef).To(Equal(rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: servingCertRole}))
+			Expect(binding.Subjects).To(ConsistOf(rbacv1.Subject{Kind: "ServiceAccount", Name: serviceAccount, Namespace: namespace}))
+		})
+
+		It("lets the gateway get and update the one APIService", func() {
+			Expect(apiServiceRules(objs)).To(ConsistOf(rbacv1.PolicyRule{
+				APIGroups:     []string{"apiregistration.k8s.io"},
+				Resources:     []string{"apiservices"},
+				ResourceNames: []string{"v1alpha1.cluster.core.oam.dev"},
+				Verbs:         []string{"get", "update"},
+			}))
+		})
+	})
+
+	It("takes the Secret and APIService names from the values, for the flags and the RBAC alike", func() {
+		objs := render(namespace, "tls:\n  autoGenerateCert: true\n  secretName: gateway-serving\n  apiServiceName: v1beta1.cluster.core.oam.dev\n")
+
+		Expect(gatewayArgs(objs)).To(ContainElements(
+			"--cluster-gateway-tls-secret="+secretNamespace+"/gateway-serving",
+			"--cluster-gateway-apiservice=v1beta1.cluster.core.oam.dev",
+		))
+		Expect(one[corev1.Secret](objs, "Secret", "gateway-serving").Namespace).To(Equal(secretNamespace))
+		Expect(find(objs, "Secret", "cluster-gateway-tls")).To(BeEmpty())
+		Expect(one[rbacv1.Role](objs, "Role", servingCertRole).Rules[0].ResourceNames).To(Equal([]string{"gateway-serving"}))
+		Expect(apiServiceRules(objs)).To(HaveLen(1))
+		Expect(apiServiceRules(objs)[0].ResourceNames).To(Equal([]string{"v1beta1.cluster.core.oam.dev"}))
+	})
+
+	It("renders none of it when tls.autoGenerateCert is false", func() {
+		objs := render(namespace, certOff)
+
+		for _, arg := range gatewayArgs(objs) {
+			Expect(arg).NotTo(HavePrefix("--cluster-gateway-"))
+		}
+		pod := gatewayPod(objs)
+		for _, volume := range pod.Volumes {
+			Expect(volume.Name).NotTo(Equal("serving-cert"))
+		}
+		Expect(pod.Containers[0].VolumeMounts).To(BeEmpty())
+		Expect(find(objs, "Secret", "cluster-gateway-tls")).To(BeEmpty())
+		Expect(find(objs, "Role", servingCertRole)).To(BeEmpty())
+		Expect(find(objs, "RoleBinding", servingCertRole)).To(BeEmpty())
+		Expect(apiServiceRules(objs)).To(BeEmpty())
+	})
+
+	It("keeps the cluster proxy mounts next to the certificate directory", func() {
+		objs := render(namespace, "ocmIntegration:\n  enabled: true\n  clusterProxy:\n    enabled: true\n")
+
+		Expect(gatewayPod(objs).Containers[0].VolumeMounts).To(ConsistOf(
+			corev1.VolumeMount{Name: "proxy-client", MountPath: "/etc/tls/", ReadOnly: true},
+			corev1.VolumeMount{Name: "proxy-server-ca", MountPath: "/etc/ca/", ReadOnly: true},
+			corev1.VolumeMount{Name: "serving-cert", MountPath: servingCertDir},
+		))
+	})
+})

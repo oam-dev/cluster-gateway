@@ -1,0 +1,45 @@
+{{- if and .Values.tls .Values.tls.autoGenerateCert }}
+{{- $secretName := .Values.tls.secretName | default "cluster-gateway-tls" }}
+{{- if not (lookup "v1" "Secret" .Values.secretNamespace $secretName) }}
+# Created empty so that the gateway needs no create permission on Secrets; the gateway fills it.
+# Kept on upgrade and uninstall: it holds the CA the APIService trusts.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ .Values.secretNamespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cluster-gateway-serving-cert
+  namespace: {{ .Values.secretNamespace }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      - {{ $secretName }}
+    verbs:
+      - get
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cluster-gateway-serving-cert
+  namespace: {{ .Values.secretNamespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cluster-gateway-serving-cert
+subjects:
+  - kind: ServiceAccount
+    name: cluster-gateway
+    namespace: {{ .Release.Namespace }}
+{{- end }}
