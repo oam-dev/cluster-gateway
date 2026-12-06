@@ -90,18 +90,26 @@ func dialProvider(ctx context.Context, network, address string) (net.Conn, error
 
 // providerTransports holds one connection pool per Provider cluster. client-go does not cache these: the Proxy
 // function makes its cache key uncacheable, and each config gets a new DialHolder. A new CA, client certificate
-// or server name replaces the pool; the bearer token is set per request by the wrappers around it.
+// or server name replaces the pool; the bearer token is set per request by the wrappers around it. A pool unused
+// for transportIdleAfter, such as one of a deleted cluster, is removed with its idle connections.
 var providerTransports = struct {
 	sync.Mutex
-	m map[string]cachedTransport
+	m         map[string]cachedTransport
+	lastSweep time.Time
 }{m: map[string]cachedTransport{}}
 
+const (
+	transportIdleAfter  = 30 * time.Minute
+	transportSweepEvery = time.Minute
+)
+
 type cachedTransport struct {
-	key [sha256.Size]byte
-	rt  *http.Transport
+	key      [sha256.Size]byte
+	rt       *http.Transport
+	lastUsed time.Time
 }
 
-func providerTransport(cluster string, tc *transport.Config, tlsConfig *tls.Config) *http.Transport {
+func providerTransport(now time.Time, cluster string, tc *transport.Config, tlsConfig *tls.Config) *http.Transport {
 	var b []byte
 	for _, part := range [][]byte{tc.TLS.CAData, tc.TLS.CertData, tc.TLS.KeyData, []byte(tc.TLS.ServerName)} {
 		b = append(binary.BigEndian.AppendUint64(b, uint64(len(part))), part...)
@@ -110,8 +118,19 @@ func providerTransport(cluster string, tc *transport.Config, tlsConfig *tls.Conf
 
 	providerTransports.Lock()
 	defer providerTransports.Unlock()
+	if now.Sub(providerTransports.lastSweep) >= transportSweepEvery {
+		providerTransports.lastSweep = now
+		for name, c := range providerTransports.m {
+			if now.Sub(c.lastUsed) >= transportIdleAfter {
+				c.rt.CloseIdleConnections()
+				delete(providerTransports.m, name)
+			}
+		}
+	}
 	cached, ok := providerTransports.m[cluster]
 	if ok && cached.key == key {
+		cached.lastUsed = now
+		providerTransports.m[cluster] = cached
 		return cached.rt
 	}
 	if ok {
@@ -125,7 +144,7 @@ func providerTransport(cluster string, tc *transport.Config, tlsConfig *tls.Conf
 		MaxIdleConnsPerHost: 25,
 		DialContext:         tc.DialHolder.Dial,
 	})
-	providerTransports.m[cluster] = cachedTransport{key: key, rt: rt}
+	providerTransports.m[cluster] = cachedTransport{key: key, rt: rt, lastUsed: now}
 	return rt
 }
 

@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/endpoints/request"
+	"k8s.io/client-go/transport"
 )
 
 // specProxy is the HTTPS_PROXY of this whole test binary. net/http reads the variable once per process, so it
@@ -286,5 +287,52 @@ var _ = Describe("Proxying to a Provider cluster", func() {
 		headers, _ := target.seen()
 		Expect(headers).To(Equal([][]string{{"Bearer " + providerToken}}))
 		Expect(dials()).To(Equal([]string{"spoke.example.test:6443"}))
+	})
+})
+
+var _ = Describe("providerTransport", func() {
+	It("removes a cluster's pool once it has been idle for 30 minutes and closes its idle connections", func() {
+		var closed sync.WaitGroup
+		closed.Add(1)
+		spoke := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		spoke.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+			if s == http.StateClosed {
+				closed.Done()
+			}
+		}
+		spoke.StartTLS()
+		DeferCleanup(spoke.Close)
+		tlsConfig := spoke.Client().Transport.(*http.Transport).TLSClientConfig
+		tc := &transport.Config{DialHolder: &transport.DialHolder{Dial: (&net.Dialer{}).DialContext}}
+		DeferCleanup(func() {
+			providerTransports.Lock()
+			defer providerTransports.Unlock()
+			delete(providerTransports.m, "idle-a")
+			delete(providerTransports.m, "idle-b")
+			providerTransports.lastSweep = time.Time{}
+		})
+		start := time.Now()
+
+		rt := providerTransport(start, "idle-a", tc, tlsConfig)
+		resp, err := rt.RoundTrip(httptest.NewRequest(http.MethodGet, spoke.URL, nil).WithContext(context.Background()))
+		Expect(err).NotTo(HaveOccurred())
+		_, _ = io.Copy(io.Discard, resp.Body)
+		Expect(resp.Body.Close()).To(Succeed())
+
+		providerTransport(start.Add(29*time.Minute), "idle-b", tc, tlsConfig)
+		Expect(providerTransport(start.Add(29*time.Minute), "idle-a", tc, tlsConfig)).To(BeIdenticalTo(rt))
+
+		providerTransport(start.Add(time.Hour), "idle-b", tc, tlsConfig)
+
+		providerTransports.Lock()
+		_, held := providerTransports.m["idle-a"]
+		providerTransports.Unlock()
+		Expect(held).To(BeFalse())
+		done := make(chan struct{})
+		go func() {
+			closed.Wait()
+			close(done)
+		}()
+		Eventually(done).Should(BeClosed())
 	})
 })

@@ -284,7 +284,7 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 	}
 	var rt http.RoundTripper
 	if cluster.Spec.Access.Credential.Type == CredentialTypeProvider {
-		rt, err = transport.HTTPWrappersForConfig(transportCfg, providerTransport(cluster.Name, transportCfg, tlsConfig))
+		rt, err = transport.HTTPWrappersForConfig(transportCfg, providerTransport(time.Now(), cluster.Name, transportCfg, tlsConfig))
 	} else {
 		rt, err = restclient.TransportFor(cfg)
 	}
