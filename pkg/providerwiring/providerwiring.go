@@ -5,6 +5,7 @@ package providerwiring
 import (
 	"context"
 	"errors"
+	"io"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -76,16 +77,13 @@ func toRequest(req v1alpha1.ProviderRequest) credentialprovider.Request {
 }
 
 // closeResolver closes the resolver's provider connections.
-// shortcut: Resolver.Close is added in a parallel change with a signature not known here; until it is there
-// this closes nothing. Once it is, call it directly.
+// shortcut: Resolver.Close() error is added in a parallel change; until both are merged this asserts io.Closer.
+// Once merged, call r.Close() directly.
 func closeResolver(r any) {
-	switch c := r.(type) {
-	case interface{ Close() error }:
+	if c, ok := r.(io.Closer); ok {
 		if err := c.Close(); err != nil {
 			klog.ErrorS(err, "Closing the credential resolver")
 		}
-	case interface{ Close() }:
-		c.Close()
 	}
 }
 

@@ -276,23 +276,17 @@ var _ = Describe("install", func() {
 
 type closer struct{ closed bool }
 
-func (c *closer) Close() { c.closed = true }
-
-type errCloser struct{ closed bool }
-
-func (c *errCloser) Close() error {
+func (c *closer) Close() error {
 	c.closed = true
 	return nil
 }
 
 var _ = Describe("closeResolver", func() {
-	It("closes a resolver with either Close signature", func() {
-		plain, withErr := &closer{}, &errCloser{}
+	It("closes a resolver that is an io.Closer", func() {
+		c := &closer{}
 
-		closeResolver(plain)
-		closeResolver(withErr)
+		closeResolver(c)
 
-		Expect(plain.closed).To(BeTrue())
-		Expect(withErr.closed).To(BeTrue())
+		Expect(c.closed).To(BeTrue())
 	})
 })
