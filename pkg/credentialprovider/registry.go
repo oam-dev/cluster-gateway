@@ -1,6 +1,7 @@
 package credentialprovider
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	sdkreg "github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/schema"
@@ -26,12 +28,15 @@ type registration struct {
 	validator       *schema.Validator
 	resourceVersion string
 	secretName      string
+	secretUID       types.UID
+	seq             uint64 // order of the listing it came from: a higher seq was listed later, so it is not older
 }
 
-// registry parses registration Secrets, reusing a parse while the Secret's name and resourceVersion stay the same.
+// registry parses registration Secrets, reusing a parse while the Secret's name, UID and resourceVersion stay the same.
 type registry struct {
 	list   SecretLister
 	mu     sync.Mutex
+	seq    uint64
 	parsed map[string]*registration
 }
 
@@ -40,6 +45,10 @@ func newRegistry(list SecretLister) *registry {
 }
 
 func (r *registry) lookup(ctx context.Context, provider string) (*registration, error) {
+	r.mu.Lock()
+	r.seq++
+	seq := r.seq
+	r.mu.Unlock()
 	secrets, err := r.list(ctx, provider)
 	if err != nil {
 		return nil, &Error{Reason: ReasonProviderUnavailable, Provider: provider, Message: fmt.Sprintf("list registrations: %v", err)}
@@ -61,7 +70,7 @@ func (r *registry) lookup(ctx context.Context, provider string) (*registration, 
 	r.mu.Lock()
 	cached := r.parsed[provider]
 	r.mu.Unlock()
-	if cached != nil && cached.secretName == s.Name && cached.resourceVersion == s.ResourceVersion {
+	if cached != nil && cached.secretName == s.Name && cached.secretUID == s.UID && cached.resourceVersion == s.ResourceVersion {
 		return cached, nil
 	}
 
@@ -69,9 +78,13 @@ func (r *registry) lookup(ctx context.Context, provider string) (*registration, 
 	if err != nil {
 		return nil, err
 	}
+	reg.seq = seq
 	r.mu.Lock()
-	r.parsed[provider] = reg
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	// A lookup that listed earlier and finishes later must not replace what a later listing stored.
+	if cur := r.parsed[provider]; cur == nil || cur.seq < seq {
+		r.parsed[provider] = reg
+	}
 	return reg, nil
 }
 
@@ -97,11 +110,12 @@ func parseRegistration(provider string, s *corev1.Secret) (*registration, error)
 	}
 	return &registration{
 		endpoint:        strings.TrimSpace(string(s.Data[sdkreg.KeyEndpoint])),
-		ca:              s.Data[sdkreg.KeyCA],
+		ca:              bytes.Clone(s.Data[sdkreg.KeyCA]),
 		describe:        slices.Contains(splitList(s.Data[sdkreg.KeyCapabilities]), "describe"),
 		validator:       validator,
 		resourceVersion: s.ResourceVersion,
 		secretName:      s.Name,
+		secretUID:       s.UID,
 	}, nil
 }
 

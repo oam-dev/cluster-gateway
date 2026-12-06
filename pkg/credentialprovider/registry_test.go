@@ -3,6 +3,7 @@ package credentialprovider
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -132,6 +133,89 @@ var _ = Describe("registry", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(third.validator).NotTo(BeIdenticalTo(first.validator))
 		Expect(third.resourceVersion).To(Equal("2"))
+	})
+
+	It("parses again when the Secret was replaced under the same name and resourceVersion", func() {
+		first := registrationSecret("a", "1", nil)
+		first.UID = "uid-1"
+		secrets = []*corev1.Secret{first}
+		r1, err := reg.lookup(context.Background(), "aws")
+		Expect(err).NotTo(HaveOccurred())
+
+		replaced := registrationSecret("a", "1", func(d map[string][]byte) { d[sdkreg.KeyEndpoint] = []byte("https://other.vela-system.svc:9443") })
+		replaced.UID = "uid-2"
+		secrets = []*corev1.Secret{replaced}
+		r2, err := reg.lookup(context.Background(), "aws")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(r2).NotTo(BeIdenticalTo(r1))
+		Expect(r2.endpoint).To(Equal("https://other.vela-system.svc:9443"))
+	})
+
+	It("keeps its own copy of the CA", func() {
+		s := registrationSecret("a", "1", nil)
+		secrets = []*corev1.Secret{s}
+		r, err := reg.lookup(context.Background(), "aws")
+		Expect(err).NotTo(HaveOccurred())
+
+		s.Data[sdkreg.KeyCA][0] = 'X'
+
+		Expect(r.ca).To(Equal([]byte("-----BEGIN CERTIFICATE-----\n")))
+	})
+
+	It("keeps the newer registration when a lookup that listed an older one finishes last", func() {
+		older, newer := registrationSecret("a", "1", nil), registrationSecret("a", "2", nil)
+		hold, listing := make(chan struct{}), make(chan struct{}, 1)
+		var calls atomic.Int32
+		reg = newRegistry(func(context.Context, string) ([]*corev1.Secret, error) {
+			if calls.Add(1) == 1 {
+				listing <- struct{}{}
+				<-hold
+				return []*corev1.Secret{older}, nil
+			}
+			return []*corev1.Secret{newer}, nil
+		})
+		slow := make(chan *registration, 1)
+		go func() {
+			defer GinkgoRecover()
+			r, err := reg.lookup(context.Background(), "aws")
+			Expect(err).NotTo(HaveOccurred())
+			slow <- r
+		}()
+		Eventually(listing).Should(Receive())
+		fresh, err := reg.lookup(context.Background(), "aws")
+		Expect(err).NotTo(HaveOccurred())
+
+		close(hold)
+		var stale *registration
+		Eventually(slow).Should(Receive(&stale))
+		Expect(stale.resourceVersion).To(Equal("1"))
+
+		again, err := reg.lookup(context.Background(), "aws")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(again).To(BeIdenticalTo(fresh))
+	})
+
+	Context("after a successful lookup", func() {
+		BeforeEach(func() {
+			secrets = []*corev1.Secret{registrationSecret("a", "1", nil)}
+			_, err := reg.lookup(context.Background(), "aws")
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("maps a lister error to ProviderUnavailable", func() {
+			listErr = errors.New("informer not synced")
+			expectError(ReasonProviderUnavailable, "informer not synced")
+		})
+
+		It("refuses a second registration", func() {
+			secrets = append(secrets, registrationSecret("b", "1", nil))
+			expectError(ReasonProviderNotRegistered, "a, b")
+		})
+	})
+
+	It("refuses a registration without the protocolVersions key as incompatible", func() {
+		secrets = []*corev1.Secret{registrationSecret("a", "1", func(d map[string][]byte) { delete(d, sdkreg.KeyProtocolVersions) })}
+		expectError(ReasonProviderIncompatible, "v1alpha1")
 	})
 
 	It("parses again when the Secret name changes with the same resourceVersion", func() {
