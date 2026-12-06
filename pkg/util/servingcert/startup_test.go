@@ -93,6 +93,24 @@ var _ = Describe("Startup", func() {
 		Expect(updated.Spec.InsecureSkipTLSVerify).To(BeFalse())
 	})
 
+	DescribeTable("sets the caBundle of an APIService rendered verified, with no caBundle yet",
+		func(caBundle []byte) {
+			rendered := apiService()
+			rendered.Spec.InsecureSkipTLSVerify = false
+			rendered.Spec.CABundle = caBundle
+			c := newClient(interceptor.Funcs{Create: noCreate}, secretWith(nil), rendered)
+
+			Expect(run(c)).To(Succeed())
+
+			updated := &apiregistrationv1.APIService{}
+			Expect(c.Get(ctx, types.NamespacedName{Name: DefaultAPIServiceName}, updated)).To(Succeed())
+			Expect(updated.Spec.CABundle).To(Equal(storedSecret(c).Data[CAKey]))
+			Expect(updated.Spec.InsecureSkipTLSVerify).To(BeFalse())
+		},
+		Entry("field absent", nil),
+		Entry("field empty", []byte{}),
+	)
+
 	It("retries a Secret failure and serves once it clears", func() {
 		failures := 3
 		c := newClient(interceptor.Funcs{

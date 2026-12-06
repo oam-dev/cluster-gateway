@@ -201,12 +201,16 @@ To switch from cert-manager to this mode, delete the cert-manager
 the gateway would replace its content with a new CA, which cert-manager would
 then overwrite.
 
-GitOps tools that render the chart with `helm template` (Argo CD, Flux) never
-see an existing object through `lookup`. They render the empty Secret and an
-APIService with `insecureSkipTLSVerify: true` and no `caBundle` on every sync,
-and the gateway writes them back within a resync period. Ignore differences on
-the Secret's `data` and on the APIService's `spec.caBundle` and
-`spec.insecureSkipTLSVerify`, or use cert-manager, for example in Argo CD:
+The chart renders the APIService with `insecureSkipTLSVerify: false` and never
+renders its `caBundle`: the gateway sets it before it serves. Because the field
+is in no manifest, neither `helm upgrade` nor a GitOps sync changes it, and no
+`ignoreDifferences` is needed for the APIService. On a fresh install the
+APIService is unavailable for the few seconds before the gateway sets it.
+
+Flux's helm-controller runs Helm, so it behaves like `helm install`. Argo CD
+renders the chart with `helm template`, where `lookup` finds nothing, so it
+renders the empty Secret on every sync. Applying it leaves the gateway's `data`
+alone; to keep the diff quiet, ignore it:
 
 ```yaml
 ignoreDifferences:
@@ -214,10 +218,6 @@ ignoreDifferences:
     name: cluster-gateway-tls
     namespace: open-cluster-management-credentials
     jsonPointers: [/data]
-  - group: apiregistration.k8s.io
-    kind: APIService
-    name: v1alpha1.cluster.core.oam.dev
-    jsonPointers: [/spec/caBundle, /spec/insecureSkipTLSVerify]
 ```
 
 ### Identity Passing

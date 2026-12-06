@@ -16,6 +16,7 @@ const (
 	servingCertDir    = "/var/run/cluster-gateway/serving-cert"
 	readerClusterRole = "open-cluster-management:cluster-gateway:managedcluster-reader"
 	certOff           = "tls:\n  autoGenerateCert: false\n"
+	apiServiceName    = "v1alpha1.cluster.core.oam.dev"
 )
 
 func gatewayPod(objs []unstructured.Unstructured) corev1.PodSpec {
@@ -23,6 +24,17 @@ func gatewayPod(objs []unstructured.Unstructured) corev1.PodSpec {
 	pod := one[appsv1.Deployment](objs, "Deployment", "gateway-deployment").Spec.Template.Spec
 	Expect(pod.Containers).To(HaveLen(1))
 	return pod
+}
+
+// apiServiceSpec returns the spec of the chart's APIService as rendered, so that a missing
+// field is told apart from an empty one.
+func apiServiceSpec(objs []unstructured.Unstructured) map[string]any {
+	GinkgoHelper()
+	found := find(objs, "APIService", apiServiceName)
+	Expect(found).To(HaveLen(1))
+	spec, ok := found[0].Object["spec"].(map[string]any)
+	Expect(ok).To(BeTrue())
+	return spec
 }
 
 func apiServiceRules(objs []unstructured.Unstructured) []rbacv1.PolicyRule {
@@ -82,6 +94,12 @@ var _ = Describe("Serving certificate", func() {
 			Expect(binding.Subjects).To(ConsistOf(rbacv1.Subject{Kind: "ServiceAccount", Name: serviceAccount, Namespace: namespace}))
 		})
 
+		It("renders the APIService verified and never renders its caBundle, which only the gateway sets", func() {
+			spec := apiServiceSpec(objs)
+			Expect(spec).To(HaveKeyWithValue("insecureSkipTLSVerify", false))
+			Expect(spec).NotTo(HaveKey("caBundle"))
+		})
+
 		It("lets the gateway get and update the one APIService", func() {
 			Expect(apiServiceRules(objs)).To(ConsistOf(rbacv1.PolicyRule{
 				APIGroups:     []string{"apiregistration.k8s.io"},
@@ -121,6 +139,9 @@ var _ = Describe("Serving certificate", func() {
 		Expect(find(objs, "Role", servingCertRole)).To(BeEmpty())
 		Expect(find(objs, "RoleBinding", servingCertRole)).To(BeEmpty())
 		Expect(apiServiceRules(objs)).To(BeEmpty())
+		spec := apiServiceSpec(objs)
+		Expect(spec).To(HaveKeyWithValue("insecureSkipTLSVerify", true))
+		Expect(spec).NotTo(HaveKey("caBundle"))
 	})
 
 	It("keeps the cluster proxy mounts next to the certificate directory", func() {
