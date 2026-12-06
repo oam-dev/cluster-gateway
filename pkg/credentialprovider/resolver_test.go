@@ -163,6 +163,27 @@ var _ = Describe("Resolver", func() {
 			ClientCertificate: &v1alpha1.ClientCertificate{}}}),
 	)
 
+	It("returns copies, so a caller that changes its Access does not change the cache", func() {
+		prov.set(func() {
+			prov.credential = &v1alpha1.Credential{
+				Value: &v1alpha1.Credential_ClientCertificate{ClientCertificate: &v1alpha1.ClientCertificate{
+					CertPem: []byte("cert-pem"), KeyPem: []byte("key-pem"),
+				}},
+				Expiration: timestamppb.New(clk.Now().Add(time.Hour)),
+			}
+		})
+		for _, a := range []*Access{mustResolve(request()), mustResolve(request())} {
+			a.CA[0], a.ClientCertificate[0], a.ClientKey[0] = 'X', 'X', 'X'
+		}
+
+		a := mustResolve(request())
+
+		Expect(a.CA).To(Equal(spokeCA))
+		Expect(a.ClientCertificate).To(Equal([]byte("cert-pem")))
+		Expect(a.ClientKey).To(Equal([]byte("key-pem")))
+		expectCalls(1, 1)
+	})
+
 	It("refuses with FeatureDisabled while the gate is off, without a provider call", func() {
 		enabled.Store(false)
 

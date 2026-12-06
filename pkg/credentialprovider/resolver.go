@@ -1,6 +1,7 @@
 package credentialprovider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,7 +89,7 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 	key := cacheKey(req.Provider, req.Cluster, config)
 	now := r.now()
 	if e, ok := r.cache.get(key, now); ok && now.Before(e.refreshAt) {
-		return &e.access, nil
+		return e.access.clone(), nil
 	}
 	v, err := shared(ctx, &r.cache.group, key, func(ctx context.Context) (any, error) {
 		a, e := r.load(ctx, reg, req, config, key)
@@ -104,8 +105,13 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 	case err != nil:
 		return nil, &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider, Message: "the request ended before the provider answered: " + err.Error()}
 	}
-	a := v.(Access)
-	return &a, nil
+	return v.(Access).clone(), nil
+}
+
+// clone copies the byte slices, which the cache and other callers share.
+func (a Access) clone() *Access {
+	a.CA, a.ClientCertificate, a.ClientKey = bytes.Clone(a.CA), bytes.Clone(a.ClientCertificate), bytes.Clone(a.ClientKey)
+	return &a
 }
 
 // Endpoint returns the cached endpoint for a cluster without calling a provider.
