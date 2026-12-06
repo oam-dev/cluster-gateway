@@ -154,7 +154,8 @@ CA and a short-lived credential from a credential provider (a separate pod it
 calls over gRPC with TLS), caches them in memory, and proxies the request.
 Nothing the provider returns is written to the cluster.
 
-The Secret names the provider and carries its config as canonical JSON:
+The Secret names the provider and carries its config as JSON (the gateway
+puts it in canonical form before sending it):
 
 ```yaml
 apiVersion: v1
@@ -167,28 +168,31 @@ metadata:
     cluster.core.oam.dev/cluster-endpoint-type: Const
 stringData:
   provider: aws
-  provider-config: '{"clusterName":"spoke-b","region":"us-west-2","roleArn":"arn:aws:iam::222222222222:role/vela-spoke-b"}'
+  provider-config: '{"clusterName":"spoke-b","externalId":"<external id>","region":"us-west-2","roleArn":"arn:aws:iam::222222222222:role/vela-spoke-b"}'
 ```
 
 The fields of `provider-config` are the provider's own and are checked against
 the schema the provider registers before any call. A provider without the
 `describe` capability expects `endpoint` and `caData` (base64 PEM, as in a
 kubeconfig) in its config. `ClusterProxy` is not supported as the endpoint type
-of a `Provider` cluster.
+of a `Provider` cluster: such a cluster still reads, but proxied requests to it
+fail with `ConfigInvalid`.
 
 The gateway finds a provider through its registration Secret
 (`cluster-credential-provider-<name>`) in the secret namespace, looked up by the
 label `cluster.core.oam.dev/cluster-credential-provider=<name>`. The gateway
 already reads Secrets there.
 
-Reads of a `ClusterGateway` (get, list, watch) show the credential type only;
-they never call the provider and never return a credential. The provider is
-called only on the proxy path, after the request is authorized.
+Reads of a `ClusterGateway` (get, list, watch) show the credential type only,
+and the endpoint once a proxied request has resolved it; they never call the
+provider and never return a credential. The provider is called only on the
+proxy path, after the request is authorized.
 
 Endpoints a provider returns must be `https`, come with a CA, and may not
 resolve to a loopback, link-local, unspecified or multicast address (or be
 `localhost`). Private ranges are allowed. The check runs again at dial time
-against every address the name resolves to.
+against every address the name resolves to. Requests to a `Provider` cluster
+never go through an HTTP proxy set in the gateway's environment.
 
 **Turning it on.** The feature gate `ClusterCredentialProviders` is off by
 default. With the chart, set:
@@ -216,8 +220,19 @@ authenticate to the provider.
 | Provider denied access | 403 | `AccessDenied` |
 | Config fails the schema, provider rejected it, endpoint refused, or no endpoint or CA | 503 | `ConfigInvalid` |
 
-Messages name the provider and carry the provider's own message. They never
-hold a token, key or certificate.
+Messages name the provider and carry the provider's own message, cut to 256
+characters. The gateway's own text never holds a token, key or certificate; what
+the provider writes in its message is up to the provider.
+
+**Trust.** Whoever can write Secrets in the secret namespace can register a
+provider, or replace a registration, and point it at any `host:port` with a CA
+of their choosing. That endpoint then receives the gateway's token for that
+provider's audience (valid for 10 minutes), the cluster name, the full
+`provider-config` (for AWS, including `externalId`) and the user name of each
+proxied request to the provider's clusters, and the endpoint and credential it
+answers with are used for those requests. Grant that write access only to
+those you would let edit every cluster Secret, which the same access already
+allows; the provider's own allowlist is what limits the clusters it serves.
 
 **Not covered yet:** a schedule for describing clusters, CA rotation with a
 retained bundle (and the `CAMismatch` reason), and reporting cloud status on
