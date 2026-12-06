@@ -229,7 +229,7 @@ authenticate to the provider.
 | The spoke's certificate failed verification and the CA bundle has changed since the request used it | 503, `Retry-After: 1` | `ProviderUnavailable` |
 | The spoke's certificate failed verification and a fresh describe returned the same CA and endpoint | 503 | `CAMismatch` |
 | Provider denied access | 403 | `AccessDenied` |
-| Config fails the schema, provider rejected it, endpoint refused, no endpoint or CA, the `provider` key is missing or not a DNS-1123 label, or the endpoint type is `ClusterProxy` | 503 | `ConfigInvalid` |
+| Config fails the schema, provider rejected it, endpoint refused, no endpoint or CA, more than 16 CAs, the `provider` key is missing or not a DNS-1123 label, or the endpoint type is `ClusterProxy` | 503 | `ConfigInvalid` |
 
 While a provider is unavailable, a credential already cached is still served
 until 30 seconds before its expiry, or, for a credential without an expiry, for
@@ -280,6 +280,9 @@ the newest CA was first seen. They are removed at the next describe after that.
 With a CA retention of 0 the bundle is exactly what the provider returned last.
 The bundle holds at most 16 CAs: those the provider returned last, then the
 newest older ones. A describe that returns more than 16 CAs counts as failed.
+The same limit applies to the `caData` of a provider without the describe
+capability: a cluster whose `caData` holds more than 16 CAs fails with
+`ConfigInvalid` on first use.
 After a restart the bundle holds only what the provider returns then. So when
 the cloud rotates the spoke's CA and the provider returns both CAs for a while,
 requests keep working through the switch.
@@ -295,11 +298,12 @@ because its body may not be replayable. It answers:
   - The CA bundle or the endpoint changed: `ProviderUnavailable` with
     `Retry-After: 1`. The next request uses the new bundle.
   - Nothing changed, or the cluster was already described this way in the last
-    minute and that describe succeeded: `CAMismatch`, with no retry hint. The message names the cluster and
-    the endpoint. This points to a misconfiguration or to something intercepting
-    the connection, not to a rotation.
+    minute and that describe succeeded: `CAMismatch`, with no retry hint. The
+    message names the cluster and the endpoint. This points to a
+    misconfiguration or to something intercepting the connection, not to a
+    rotation.
   - The describe failed: `ProviderUnavailable` with `Retry-After: 5`. The same
-    answer is given until the next describe, a minute later.
+    answer is given for the rest of that minute.
 
 **Settings.** Three settings control the schedules. A flag sets the default for
 the hub. An annotation on the cluster Secret overrides it for one cluster. The
