@@ -407,6 +407,33 @@ var _ = Describe("Resolver", func() {
 		}, ReasonConfigInvalid),
 	)
 
+	Context("verifies the provider's TLS certificate", func() {
+		It("refuses a provider whose certificate the registration CA did not sign", func() {
+			otherCA, _ := newServingPair()
+			writeRegistration(client, "2", prov.addr, otherCA, "credential,describe")
+
+			e := resolveError(request(), ReasonProviderUnavailable)
+
+			Expect(e.Message).To(ContainSubstring("certificate"))
+			expectCalls(0, 0)
+		})
+
+		It("refuses a provider whose certificate does not name the registration endpoint's host", func() {
+			_, port, err := net.SplitHostPort(prov.addr)
+			Expect(err).NotTo(HaveOccurred())
+			// localhost may resolve to ::1 first; serve there too so every attempt reaches the TLS handshake.
+			if lis6, err := net.Listen("tcp", net.JoinHostPort("::1", port)); err == nil {
+				go func() { _ = prov.server.Serve(lis6) }()
+			}
+			writeRegistration(client, "2", net.JoinHostPort("localhost", port), prov.ca, "credential,describe")
+
+			e := resolveError(request(), ReasonProviderUnavailable)
+
+			Expect(e.Message).To(And(ContainSubstring("x509"), ContainSubstring("localhost")))
+			expectCalls(0, 0)
+		})
+	})
+
 	It("builds a new connection when the registration CA changes", func() {
 		mustResolve(request())
 		prov.server.Stop()
