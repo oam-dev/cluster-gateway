@@ -119,7 +119,24 @@ var _ = Describe("recordingTLS", func() {
 
 		err := handshake(recordingTLS(&tls.Config{RootCAs: roots}, "", &failed), []issued{issue(leafTemplate("x.test"), &root)}, tls.VersionTLS13)
 
-		Expect(err).To(HaveOccurred())
+		Expect(err).To(MatchError(ContainSubstring("ServerName")))
+	})
+
+	It("checks the configured server name, not the host", func() {
+		root := issue(caTemplate("root"), nil)
+		roots := x509.NewCertPool()
+		roots.AddCert(root.cert)
+		var failed error
+
+		accepted := handshake(recordingTLS(&tls.Config{RootCAs: roots, ServerName: "spoke.test"}, "other.test", &failed),
+			[]issued{issue(leafTemplate("spoke.test"), &root)}, tls.VersionTLS13)
+		refused := handshake(recordingTLS(&tls.Config{RootCAs: roots, ServerName: "spoke.test"}, "other.test", &failed),
+			[]issued{issue(leafTemplate("other.test"), &root)}, tls.VersionTLS13)
+
+		Expect(accepted).NotTo(HaveOccurred())
+		var verification *tls.CertificateVerificationError
+		Expect(errors.As(refused, &verification)).To(BeTrue(), "%v", refused)
+		Expect(errors.As(failed, &verification)).To(BeTrue(), "%v", failed)
 	})
 
 	// Every case is checked against crypto/tls itself, the oracle, on both TLS versions.
