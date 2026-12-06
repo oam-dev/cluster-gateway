@@ -285,6 +285,22 @@ var _ = Describe("Resolver", func() {
 		expectCalls(2, 2)
 	})
 
+	It("keeps one entry per provider and cluster, so a config change evicts the old entry", func() {
+		before := requestFor(`{"clusterName":"spoke","region":"a"}`)
+		mustResolve(before)
+		other := Request{Cluster: "other", Provider: testProviderName, Config: []byte(`{"clusterName":"other"}`)}
+		mustResolve(other)
+
+		mustResolve(requestFor(`{"clusterName":"spoke","region":"b"}`))
+
+		_, cached := resolver.Endpoint(before)
+		Expect(cached).To(BeFalse(), "the entry of the old config is still cached")
+		_, cached = resolver.Endpoint(other)
+		Expect(cached).To(BeTrue(), "another cluster's entry was evicted")
+		mustResolve(before)
+		expectCalls(4, 4)
+	})
+
 	It("shares one provider round between concurrent first callers", func() {
 		errs := make(chan error, 20)
 		var wg sync.WaitGroup

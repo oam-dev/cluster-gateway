@@ -96,13 +96,13 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 			Message: "provider-config of cluster " + req.Cluster + " does not match the provider's schema: " + fieldErrors(err)}
 	}
 
-	key := cacheKey(req.Provider, req.Cluster, config)
+	s, key := slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config)
 	now := r.now()
-	if e, ok := r.cache.get(key, now); ok && now.Before(e.refreshAt) {
+	if e, ok := r.cache.get(s, key, now); ok && now.Before(e.refreshAt) {
 		return e.access.clone(), nil
 	}
 	v, err := shared(ctx, &r.cache.group, key, func(ctx context.Context) (any, error) {
-		a, e := r.load(ctx, reg, req, config, key)
+		a, e := r.load(ctx, reg, req, config, s, key)
 		if e != nil {
 			return nil, e
 		}
@@ -130,7 +130,7 @@ func (r *Resolver) Endpoint(req Request) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	e, ok := r.cache.peek(cacheKey(req.Provider, req.Cluster, config))
+	e, ok := r.cache.peek(slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config))
 	return e.access.Endpoint, ok
 }
 
@@ -153,9 +153,9 @@ func fieldErrors(err error) string {
 
 // load runs once per key at a time. A new entry starts from the cluster's endpoint and CA; a refresh asks
 // for the credential only and keeps them.
-func (r *Resolver) load(ctx context.Context, reg *registration, req Request, config []byte, key string) (Access, *Error) {
+func (r *Resolver) load(ctx context.Context, reg *registration, req Request, config []byte, s slot, key string) (Access, *Error) {
 	now := r.now()
-	old, ok := r.cache.peek(key)
+	old, ok := r.cache.peek(s, key)
 	switch {
 	case ok && now.Before(old.refreshAt):
 		return old.access, nil // refreshed by the round that ended just before this one
@@ -169,15 +169,15 @@ func (r *Resolver) load(ctx context.Context, reg *registration, req Request, con
 			return Access{}, e
 		}
 		if e.Reason != ReasonProviderUnavailable {
-			r.cache.drop(key)
+			r.cache.drop(s, key)
 			return Access{}, e
 		}
 		old.backoff = min(max(2*old.backoff, firstBackoff), maxBackoff)
 		old.retryAt, old.lastError = now.Add(old.backoff), e
-		r.cache.put(key, old)
+		r.cache.put(s, old)
 		return serveStale(old, now)
 	}
-	r.cache.put(key, newEntry(req.Provider, a, expiry, now))
+	r.cache.put(s, newEntry(key, a, expiry, now))
 	return a, nil
 }
 

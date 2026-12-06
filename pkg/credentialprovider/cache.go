@@ -22,8 +22,11 @@ const (
 	sweepEvery            = time.Minute
 )
 
+// slot is where a cluster's one entry lives: the entry for a new config of the cluster replaces the old one.
+type slot struct{ provider, cluster string }
+
 type entry struct {
-	provider   string
+	key        string // the cacheKey of the config the access was resolved for
 	access     Access
 	staleUntil time.Time // a stale entry is served until then
 	refreshAt  time.Time
@@ -35,12 +38,12 @@ type entry struct {
 
 // newEntry refreshes at 80% of the credential's life, but not sooner than minRefresh. A zero expiry means the
 // provider gave none.
-func newEntry(provider string, a Access, expiry, now time.Time) entry {
+func newEntry(key string, a Access, expiry, now time.Time) entry {
 	life, staleUntil := defaultCredentialLife, now.Add(noExpiryStaleFor)
 	if !expiry.IsZero() {
 		life, staleUntil = min(expiry.Sub(now), maxCredentialLife), expiry.Add(-staleMargin)
 	}
-	return entry{provider: provider, access: a, staleUntil: staleUntil, refreshAt: now.Add(max(life*8/10, minRefresh)), lastUsed: now}
+	return entry{key: key, access: a, staleUntil: staleUntil, refreshAt: now.Add(max(life*8/10, minRefresh)), lastUsed: now}
 }
 
 // servable reports whether a stale entry may still be served: until staleMargin before its expiry, or for
@@ -49,16 +52,16 @@ func (e entry) servable(now time.Time) bool {
 	return now.Before(e.staleUntil)
 }
 
-// cache holds resolved access per provider, cluster and canonical config. Memory only.
+// cache holds resolved access per provider and cluster, for one canonical config at a time. Memory only.
 type cache struct {
 	mu        sync.Mutex
-	entries   map[string]entry
+	entries   map[slot]entry
 	lastSweep time.Time
 	group     singleflight.Group
 }
 
 func newCache() *cache {
-	return &cache{entries: map[string]entry{}}
+	return &cache{entries: map[slot]entry{}}
 }
 
 // cacheKey hashes the provider name, the cluster name and the canonical config, each with its length in front.
@@ -71,8 +74,9 @@ func cacheKey(provider, cluster string, config []byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// get returns the entry and marks it used. At most once a minute it first removes entries idle for idleAfter.
-func (c *cache) get(key string, now time.Time) (entry, bool) {
+// get returns the slot's entry for key and marks it used. At most once a minute it first removes entries idle
+// for idleAfter.
+func (c *cache) get(s slot, key string, now time.Time) (entry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if now.Sub(c.lastSweep) >= sweepEvery {
@@ -83,41 +87,48 @@ func (c *cache) get(key string, now time.Time) (entry, bool) {
 			}
 		}
 	}
-	e, ok := c.entries[key]
-	if ok {
-		e.lastUsed = now
-		c.entries[key] = e
+	e, ok := c.entries[s]
+	if !ok || e.key != key {
+		return entry{}, false
 	}
-	return e, ok
+	e.lastUsed = now
+	c.entries[s] = e
+	return e, true
 }
 
-// peek returns the entry without marking it used.
-func (c *cache) peek(key string) (entry, bool) {
+// peek returns the slot's entry for key without marking it used.
+func (c *cache) peek(s slot, key string) (entry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, ok := c.entries[key]
-	return e, ok
+	e, ok := c.entries[s]
+	if !ok || e.key != key {
+		return entry{}, false
+	}
+	return e, true
 }
 
-func (c *cache) put(key string, e entry) {
+func (c *cache) put(s slot, e entry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = e
+	c.entries[s] = e
 }
 
-func (c *cache) drop(key string) {
+// drop removes the slot's entry if it still is the one for key.
+func (c *cache) drop(s slot, key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.entries, key)
+	if e, ok := c.entries[s]; ok && e.key == key {
+		delete(c.entries, s)
+	}
 }
 
 // dropProvider removes every entry of the provider.
 func (c *cache) dropProvider(provider string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for k, e := range c.entries {
-		if e.provider == provider {
-			delete(c.entries, k)
+	for s := range c.entries {
+		if s.provider == provider {
+			delete(c.entries, s)
 		}
 	}
 }
