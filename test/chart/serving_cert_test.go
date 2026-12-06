@@ -79,7 +79,7 @@ var _ = Describe("Serving certificate", func() {
 			Expect(secret.StringData).To(BeEmpty())
 		})
 
-		It("lets the gateway get and update that Secret by name, and nothing else", func() {
+		It("names the gateway's Secret in a Role of its own, with get and update only", func() {
 			role := one[rbacv1.Role](objs, "Role", servingCertRole)
 			Expect(role.Namespace).To(Equal(secretNamespace))
 			Expect(role.Rules).To(ConsistOf(rbacv1.PolicyRule{
@@ -92,6 +92,25 @@ var _ = Describe("Serving certificate", func() {
 			Expect(binding.Namespace).To(Equal(secretNamespace))
 			Expect(binding.RoleRef).To(Equal(rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: servingCertRole}))
 			Expect(binding.Subjects).To(ConsistOf(rbacv1.Subject{Kind: "ServiceAccount", Name: serviceAccount, Namespace: namespace}))
+		})
+
+		It("lets the gateway get, list, watch and update Secrets in secretNamespace, but not create, patch or delete them", func() {
+			reader := one[rbacv1.Role](objs, "Role", "cluster-gateway-secret-reader")
+			Expect(reader.Namespace).To(Equal(secretNamespace))
+			Expect(reader.Rules).To(ConsistOf(rbacv1.PolicyRule{
+				APIGroups: []string{""},
+				Resources: []string{"secrets"},
+				Verbs:     []string{"get", "list", "watch", "update"},
+			}))
+			for _, obj := range objs {
+				if obj.GetKind() != "Role" || obj.GetNamespace() != secretNamespace {
+					continue
+				}
+				role := one[rbacv1.Role](objs, "Role", obj.GetName())
+				for _, rule := range role.Rules {
+					Expect(rule.Verbs).NotTo(ContainElement(BeElementOf("*", "create", "patch", "delete", "deletecollection")), role.Name)
+				}
+			}
 		})
 
 		It("renders the APIService verified and never renders its caBundle, which only the gateway sets", func() {

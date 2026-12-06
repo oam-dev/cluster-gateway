@@ -190,10 +190,10 @@ works), grants the Role `cluster-gateway-serving-cert` (`get`, `update` on the
 Secret by name) and the APIService rule in its ClusterRole, and creates the
 empty Secret unless one already exists. The Secret carries
 `helm.sh/resource-policy: keep`, so upgrades and `helm uninstall` leave it, and
-the CA, in place; delete it by hand after an uninstall. The chart's older
-`cluster-gateway-secret-reader` Role still grants every verb on Secrets in
-`secretNamespace`; keep that namespace free of ServiceAccounts with more
-privileges than the gateway. An upgrade with `--reuse-values` from values
+the CA, in place; delete it by hand after an uninstall. The chart's
+`cluster-gateway-secret-reader` Role grants `get`, `list`, `watch` and `update`
+on Secrets in `secretNamespace`, for the cluster Secrets; no Role of the chart
+lets the gateway create, patch or delete a Secret. An upgrade with `--reuse-values` from values
 without a `tls` block leaves the mode off.
 
 To switch from cert-manager to this mode, delete the cert-manager
