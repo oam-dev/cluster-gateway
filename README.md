@@ -181,18 +181,25 @@ fail with `ConfigInvalid`.
 The gateway finds a provider through its registration Secret
 (`cluster-credential-provider-<name>`) in the secret namespace, looked up by the
 label `cluster.core.oam.dev/cluster-credential-provider=<name>`. The gateway
-already reads Secrets there.
+already reads Secrets there. The provider name must be a DNS-1123 label (lower
+case letters, digits and `-`, at most 63 characters); any other name fails with
+`ConfigInvalid`.
 
 Reads of a `ClusterGateway` (get, list, watch) show the credential type only,
 and the endpoint once a proxied request has resolved it; they never call the
 provider and never return a credential. The provider is called only on the
 proxy path, after the request is authorized.
 
-Endpoints a provider returns must be `https`, come with a CA, and may not
-resolve to a loopback, link-local, unspecified or multicast address (or be
-`localhost`). Private ranges are allowed. The check runs again at dial time
-against every address the name resolves to. Requests to a `Provider` cluster
-never go through an HTTP proxy set in the gateway's environment.
+Endpoints a provider returns must be `https`, carry no user info, come with a
+CA, and may not be `localhost` or a name under `.localhost`. They may not
+resolve to a loopback, link-local, unspecified or multicast address, to
+`0.0.0.0/8`, to the Alibaba Cloud metadata address `100.100.100.200`, or to
+AWS's IPv6 service range `fd00:ec2::/32` (these checks also apply to the
+IPv4-mapped and zoned forms). A host whose last label is all digits or `0x`
+plus hex digits but is not a valid IP address (such as `127.1` or `0x7f.1`) is
+refused. Private ranges are allowed. The check runs again at dial time against
+every address the name resolves to. Requests to a `Provider` cluster never go
+through an HTTP proxy set in the gateway's environment.
 
 **Turning it on.** The feature gate `ClusterCredentialProviders` is off by
 default. With the chart, set:
@@ -215,14 +222,22 @@ authenticate to the provider.
 | --- | --- | --- |
 | Gate off | 503 | `FeatureDisabled` |
 | No registration, more than one, or an incomplete one | 503 | `ProviderNotRegistered` |
-| No shared protocol version, or the provider does not implement the call | 503 | `ProviderIncompatible` |
-| Provider unreachable, timed out, rejected the gateway's token, or the token request failed | 503, `Retry-After: 5` | `ProviderUnavailable` |
+| No shared protocol version, the provider does not implement the call, or the credential is neither a token nor a complete certificate and key | 503 | `ProviderIncompatible` |
+| Provider unreachable, timed out, rejected the gateway's token, the token request failed, the credential is already expired, the registrations cannot be listed, or the credential resolver is not initialized yet | 503, `Retry-After: 5` | `ProviderUnavailable` |
 | Provider denied access | 403 | `AccessDenied` |
-| Config fails the schema, provider rejected it, endpoint refused, or no endpoint or CA | 503 | `ConfigInvalid` |
+| Config fails the schema, provider rejected it, endpoint refused, no endpoint or CA, the `provider` key is missing or not a DNS-1123 label, or the endpoint type is `ClusterProxy` | 503 | `ConfigInvalid` |
 
-Messages name the provider and carry the provider's own message, cut to 256
-characters. The gateway's own text never holds a token, key or certificate; what
-the provider writes in its message is up to the provider.
+While a provider is unavailable, a credential already cached is still served
+until 30 seconds before its expiry, or, for a credential without an expiry, for
+one hour after it was fetched. That also holds while the registrations cannot
+be listed. A deleted or unusable registration, or the gate turned off, stops
+serving at once.
+
+Messages name the provider (except when the `provider` key is missing or
+invalid) and carry the provider's own message, cut to 256 characters; an
+endpoint quoted in an error is cut to 256 characters too. The gateway's own text
+never holds a token, key or certificate; what the provider writes in its message
+is up to the provider.
 
 **Trust.** Whoever can write Secrets in the secret namespace can register a
 provider, or replace a registration, and point it at any `host:port` with a CA
