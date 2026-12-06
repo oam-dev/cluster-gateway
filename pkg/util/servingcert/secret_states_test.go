@@ -157,4 +157,68 @@ var _ = Describe("EnsureSecret without create permission on Secrets", func() {
 		Expect(err).To(HaveOccurred())
 		expectNoPrivateKey(err.Error(), old[KeyKey], old[CAKeyKey])
 	})
+
+	It("keeps the CA and issues a new certificate when the Secret holds one for another Service", func() {
+		now := time.Now()
+		elsewhere := Service{Namespace: "other-namespace", Name: gatewayService.Name}
+		old, err := Generate(elsewhere.Hosts(), now.Add(-time.Hour), now.Add(ServingValidity))
+		Expect(err).NotTo(HaveOccurred())
+		writes := 0
+		c := interceptor.NewClient(fake.NewClientBuilder().WithObjects(secretWith(old)).Build(), interceptor.Funcs{
+			Create: noCreate,
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				writes++
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+
+		res, err := EnsureSecret(ctx, c, secretNamespace, secretName, gatewayService)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(writes).To(Equal(1))
+		data := storedSecret(c).Data
+		Expect(data[CAKey]).To(Equal(old[CAKey]))
+		Expect(data[CertKey]).NotTo(Equal(old[CertKey]))
+		Expect(res.Cert).To(Equal(data[CertKey]))
+		Expect(Check(data, []string{"gateway-service", "gateway-service.vela-system.svc"}, now.Add(RenewBefore))).To(Succeed())
+	})
+
+	It("replaces a CA that has already expired, without keeping it as the previous CA", func() {
+		now := time.Now()
+		expired, err := Generate(gatewayService.Hosts(), now.Add(-2*ServingValidity), now.Add(-time.Hour))
+		Expect(err).NotTo(HaveOccurred())
+		older, err := Generate(gatewayService.Hosts(), now.Add(-time.Hour), now.Add(time.Hour))
+		Expect(err).NotTo(HaveOccurred())
+		expired[PreviousCAKey] = older[CAKey]
+		stale := secretWith(expired)
+		stale.Annotations = map[string]string{PreviousCAUntilAnnotation: now.Add(time.Hour).Format(time.RFC3339)}
+		c := interceptor.NewClient(fake.NewClientBuilder().WithObjects(stale).Build(), interceptor.Funcs{Create: noCreate})
+
+		res, err := EnsureSecret(ctx, c, secretNamespace, secretName, gatewayService)
+
+		Expect(err).NotTo(HaveOccurred())
+		stored := storedSecret(c)
+		Expect(stored.Data[CAKey]).NotTo(Equal(expired[CAKey]))
+		Expect(stored.Data).NotTo(HaveKey(PreviousCAKey))
+		Expect(stored.Annotations).NotTo(HaveKey(PreviousCAUntilAnnotation))
+		Expect(res.CABundle).To(Equal(stored.Data[CAKey]))
+		Expect(Check(stored.Data, gatewayService.RequiredHosts(), now.Add(RenewBefore))).To(Succeed())
+	})
+
+	It("trusts only the current CA once the overlap with the previous CA has ended", func() {
+		now := time.Now()
+		current, err := Generate(gatewayService.Hosts(), now.Add(-time.Hour), now.Add(ServingValidity))
+		Expect(err).NotTo(HaveOccurred())
+		previous, err := Generate(gatewayService.Hosts(), now.Add(-time.Hour), now.Add(ServingValidity))
+		Expect(err).NotTo(HaveOccurred())
+		current[PreviousCAKey] = previous[CAKey]
+		ended := secretWith(current)
+		ended.Annotations = map[string]string{PreviousCAUntilAnnotation: now.Add(-time.Minute).Format(time.RFC3339)}
+		c := interceptor.NewClient(fake.NewClientBuilder().WithObjects(ended).Build(), interceptor.Funcs{Create: noCreate})
+
+		res, err := EnsureSecret(ctx, c, secretNamespace, secretName, gatewayService)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.CABundle).To(Equal(current[CAKey]))
+	})
 })
