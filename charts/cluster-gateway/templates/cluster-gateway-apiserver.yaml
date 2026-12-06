@@ -79,3 +79,8 @@ spec:
           {{- end }}
           ports:
             - containerPort: 9443
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9443
+              scheme: HTTPS

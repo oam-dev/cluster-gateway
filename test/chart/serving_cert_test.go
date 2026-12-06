@@ -8,6 +8,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 const (
@@ -60,6 +61,16 @@ var _ = Describe("Serving certificate", func() {
 				"--cluster-gateway-apiservice=v1alpha1.cluster.core.oam.dev",
 				"--cluster-gateway-cert-dir="+servingCertDir,
 			))
+		})
+
+		It("reports the pod Ready only once the API server serves, so after its certificate is prepared", func() {
+			Expect(gatewayPod(objs).Containers[0].ReadinessProbe).To(Equal(&corev1.Probe{
+				ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
+					Path:   "/readyz",
+					Port:   intstr.FromInt32(9443),
+					Scheme: corev1.URISchemeHTTPS,
+				}},
+			}))
 		})
 
 		It("mounts a writable emptyDir at the certificate directory", func() {
