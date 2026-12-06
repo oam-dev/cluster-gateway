@@ -124,6 +124,11 @@ func EnsureSecret(ctx context.Context, c client.Client, namespace, name string, 
 			err = c.Update(ctx, secret)
 		} else {
 			err = c.Create(ctx, secret)
+			if apierrors.IsForbidden(err) {
+				return errors.Wrapf(err, "secret %s/%s does not exist and cluster-gateway may not create it: "+
+					"create it empty (the cluster-gateway chart does when tls.autoGenerateCert is true), "+
+					"or turn this mode off by leaving --cluster-gateway-tls-secret unset", namespace, name)
+			}
 		}
 		if err != nil {
 			return err
