@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	maxIssues   = 20          // the cloud issues kept per cluster
-	maxCAs      = 16          // the CAs held per cluster, and the most an answer may return
-	forcedEvery = time.Minute // at most one describe per cluster after a rejected certificate
+	maxIssues    = 20          // the cloud issues kept per cluster
+	maxCAs       = 16          // the CAs held per cluster, and the most an answer may return
+	maxShortText = 64          // the characters kept of a version, an issue code and an issue severity
+	forcedEvery  = time.Minute // at most one describe per cluster after a rejected certificate
 )
 
 // Description is what is held for a cluster from its last DescribeCluster answers.
@@ -246,18 +247,23 @@ func (r *Resolver) Describe(req Request) (Description, bool) {
 	return d, true
 }
 
-// cloudStatus keeps at most maxIssues issues, with messages of at most maxProviderText characters, and leaves
-// out details_json.
+// cloudStatus keeps at most maxIssues issues, with messages of at most maxProviderText characters, a version,
+// codes and severities of at most maxShortText characters, and leaves out details_json.
 func cloudStatus(d *v1alpha1.ClusterDescription) *CloudStatus {
-	c := &CloudStatus{Phase: cmp.Or(phases[d.GetPhase()], "Unknown"), Version: d.GetVersion()}
+	c := &CloudStatus{Phase: cmp.Or(phases[d.GetPhase()], "Unknown"), Version: cut(d.GetVersion(), maxShortText)}
 	if d.GetObservedAt() != nil {
 		c.ObservedAt = d.GetObservedAt().AsTime()
 	}
 	for _, i := range d.GetIssues()[:min(len(d.GetIssues()), maxIssues)] {
-		m := []rune(i.GetMessage())
-		c.Issues = append(c.Issues, Issue{Code: i.GetCode(), Message: string(m[:min(len(m), maxProviderText)]), Severity: i.GetSeverity()})
+		c.Issues = append(c.Issues, Issue{Code: cut(i.GetCode(), maxShortText), Message: cut(i.GetMessage(), maxProviderText),
+			Severity: cut(i.GetSeverity(), maxShortText)})
 	}
 	return c
+}
+
+func cut(s string, n int) string {
+	r := []rune(s)
+	return string(r[:min(len(r), n)])
 }
 
 // splitPEM returns each CERTIFICATE block of a PEM bundle on its own.

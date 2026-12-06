@@ -285,6 +285,18 @@ var _ = Describe("Resolver describe schedule", func() {
 		Expect(c.Issues[0]).To(Equal(Issue{Code: "C", Message: strings.Repeat("é", 256), Severity: "Error"}))
 	})
 
+	It("keeps at most 64 characters of the version and of an issue's code and severity", func() {
+		long := strings.Repeat("é", 100)
+		describeWith(&v1alpha1.ClusterDescription{Endpoint: "https://spoke.fake.invalid", CaPem: f.spokeCA, Version: long,
+			Issues: []*v1alpha1.Issue{{Code: long, Message: "m", Severity: long}}})
+
+		f.mustResolve(req)
+
+		c := described().Cloud
+		Expect(c.Version).To(Equal(strings.Repeat("é", 64)))
+		Expect(c.Issues).To(Equal([]Issue{{Code: strings.Repeat("é", 64), Message: "m", Severity: strings.Repeat("é", 64)}}))
+	})
+
 	It("returns copies from Describe and never calls a provider there", func() {
 		_, ok := f.resolver.Describe(req)
 		Expect(ok).To(BeFalse())
