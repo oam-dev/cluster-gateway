@@ -2,6 +2,7 @@ package credentialprovider
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"sync"
 	"time"
@@ -60,9 +61,14 @@ func newCache() *cache {
 	return &cache{entries: map[string]entry{}}
 }
 
+// cacheKey hashes the provider name, the cluster name and the canonical config, each with its length in front.
 func cacheKey(provider, cluster string, config []byte) string {
-	sum := sha256.Sum256(config)
-	return provider + "/" + cluster + "/" + hex.EncodeToString(sum[:])
+	h := sha256.New()
+	for _, part := range [][]byte{[]byte(provider), []byte(cluster), config} {
+		h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(part))))
+		h.Write(part)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // get returns the entry and marks it used. At most once a minute it first removes entries idle for idleAfter.
