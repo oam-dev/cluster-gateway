@@ -319,12 +319,15 @@ func StartBackgroundReconciler(ctx context.Context, c client.Client, secretNames
 	}()
 
 	wait.UntilWithContext(ctx, func(stepCtx context.Context) {
-		res, err := EnsureClusterGatewayTLS(stepCtx, c, secretNamespace, secretName, svc, apiServiceName)
+		res, servingSvc, err := ensureServingSecret(stepCtx, c, secretNamespace, secretName, svc, apiServiceName)
 		if err != nil {
-			klog.ErrorS(err, "Failed to reconcile cluster-gateway serving cert and caBundle")
+			klog.ErrorS(err, "Failed to reconcile cluster-gateway serving cert")
 			return
 		}
-		if certDir != "" && res != nil {
+		if err := reconcileAPIService(stepCtx, c, apiServiceName, res.CABundle, servingSvc); err != nil {
+			klog.ErrorS(err, "Failed to set the APIService caBundle")
+		}
+		if certDir != "" {
 			certFile := filepath.Join(certDir, CertKey)
 			keyFile := filepath.Join(certDir, KeyKey)
 			if _, err := WriteFileIfChanged(certFile, res.Cert); err != nil {

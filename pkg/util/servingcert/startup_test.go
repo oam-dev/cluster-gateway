@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -164,4 +165,38 @@ var _ = Describe("Startup", func() {
 			},
 		}),
 	)
+})
+
+var _ = Describe("Background reconciler", func() {
+	It("writes the certificate files even when the APIService cannot be read", func() {
+		forbidden := func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isAPIService := obj.(*apiregistrationv1.APIService); isAPIService {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "apiregistration.k8s.io", Resource: "apiservices"}, key.Name, nil)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}
+		c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(buildSchemeOrDie()).WithObjects(secretWith(nil)).Build(),
+			interceptor.Funcs{Create: noCreate, Get: forbidden})
+		ctx, cancel := context.WithCancel(context.Background())
+		certDir := GinkgoT().TempDir()
+		svc := gatewayService
+		done := make(chan struct{})
+		DeferCleanup(func() {
+			cancel()
+			Eventually(done).Should(BeClosed())
+		})
+
+		go func() {
+			defer close(done)
+			StartBackgroundReconciler(ctx, c, secretNamespace, secretName, &svc, DefaultAPIServiceName, certDir, 10*time.Millisecond)
+		}()
+
+		Eventually(func(g Gomega) {
+			written, err := os.ReadFile(filepath.Join(certDir, CertKey))
+			g.Expect(err).NotTo(HaveOccurred())
+			secret := &corev1.Secret{}
+			g.Expect(c.Get(ctx, secretKey, secret)).To(Succeed())
+			g.Expect(written).To(Equal(secret.Data[CertKey]))
+		}).Should(Succeed())
+	})
 })
