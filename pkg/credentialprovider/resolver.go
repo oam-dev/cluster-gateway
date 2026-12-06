@@ -307,5 +307,15 @@ func (r *Resolver) callError(provider, method string, cc *grpc.ClientConn, err e
 	case codes.Unimplemented:
 		reason = ReasonProviderIncompatible
 	}
-	return &Error{Reason: reason, Provider: provider, Message: fmt.Sprintf("%s: %s: %s", method, st.Code(), st.Message())}
+	return &Error{Reason: reason, Provider: provider, Message: fmt.Sprintf("%s: %s: %s", method, st.Code(), truncate(st.Message()))}
+}
+
+// maxProviderText bounds the text a provider chooses that goes into an error.
+const maxProviderText = 256
+
+func truncate(s string) string {
+	if r := []rune(s); len(r) > maxProviderText {
+		return string(r[:maxProviderText]) + "..."
+	}
+	return s
 }

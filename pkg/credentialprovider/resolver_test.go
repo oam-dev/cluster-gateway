@@ -429,6 +429,16 @@ var _ = Describe("Resolver", func() {
 		Expect(mustResolve(request()).Token).To(HavePrefix(fakeTokenPrefix))
 	})
 
+	It("keeps no more than 256 characters of the provider's message", func() {
+		long := strings.Repeat("é", 300)
+		prov.set(func() { prov.credentialErr = status.Error(codes.InvalidArgument, long) })
+
+		e := resolveError(request(), ReasonConfigInvalid)
+
+		Expect(e.Message).To(ContainSubstring(strings.Repeat("é", 256)))
+		Expect(e.Message).NotTo(ContainSubstring(strings.Repeat("é", 257)))
+	})
+
 	It("serves a stale credential while the provider is unavailable, backing off between calls", func() {
 		first := mustResolve(request())
 		cloud.MakeUnavailable()
