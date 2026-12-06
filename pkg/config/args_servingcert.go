@@ -18,13 +18,18 @@ var (
 	ClusterGatewayService string
 
 	// ClusterGatewayAPIService is the name of the APIService whose caBundle is reconciled.
-	ClusterGatewayAPIService = "v1alpha1.cluster.core.oam.dev"
+	ClusterGatewayAPIService = defaultClusterGatewayAPIService
 
 	// ClusterGatewayCertDir is the local directory where serving cert files (tls.crt, tls.key) are written.
 	ClusterGatewayCertDir string
 
 	// ClusterGatewayTLSResyncPeriod is the interval between background renewal and caBundle repair cycles.
-	ClusterGatewayTLSResyncPeriod = time.Minute
+	ClusterGatewayTLSResyncPeriod = defaultClusterGatewayTLSResyncPeriod
+)
+
+const (
+	defaultClusterGatewayAPIService      = "v1alpha1.cluster.core.oam.dev"
+	defaultClusterGatewayTLSResyncPeriod = time.Minute
 )
 
 // ParseNamespacedName parses a string formatted as [namespace/]name.
@@ -53,8 +58,15 @@ func ParseNamespacedName(val, defaultNamespace string) (string, string, error) {
 // ValidateServingCert validates serving cert flags if enabled.
 func ValidateServingCert() error {
 	if len(ClusterGatewayTLSSecret) == 0 {
-		if len(ClusterGatewayService) > 0 {
-			return fmt.Errorf("--cluster-gateway-service can only be set when --cluster-gateway-tls-secret is configured")
+		for flag, set := range map[string]bool{
+			"--cluster-gateway-service":           len(ClusterGatewayService) > 0,
+			"--cluster-gateway-apiservice":        ClusterGatewayAPIService != defaultClusterGatewayAPIService,
+			"--cluster-gateway-cert-dir":          len(ClusterGatewayCertDir) > 0,
+			"--cluster-gateway-tls-resync-period": ClusterGatewayTLSResyncPeriod != defaultClusterGatewayTLSResyncPeriod,
+		} {
+			if set {
+				return fmt.Errorf("%s can only be set when --cluster-gateway-tls-secret is configured", flag)
+			}
 		}
 		return nil
 	}
