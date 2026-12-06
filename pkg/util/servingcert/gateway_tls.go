@@ -286,8 +286,9 @@ func ensureAPIServiceCABundle(ctx context.Context, c client.Client, apiServiceNa
 }
 
 // StartBackgroundReconciler runs a continuous reconciliation loop at the given interval.
-// It checks cert expiration, renews the secret when necessary, writes updated cert files to
-// certDir (enabling dynamic cert reloading), and repairs the APIService caBundle if reset.
+// It checks cert expiration, renews the secret when necessary, repairs the APIService caBundle
+// if reset, and writes updated cert files to certDir (enabling dynamic cert reloading) once the
+// APIService trusts the CA that signed them.
 func StartBackgroundReconciler(ctx context.Context, c client.Client, secretNamespace, secretName string, svc *Service, apiServiceName, certDir string, interval time.Duration) {
 	if interval <= 0 {
 		interval = time.Minute
@@ -327,15 +328,32 @@ func StartBackgroundReconciler(ctx context.Context, c client.Client, secretNames
 		if err := reconcileAPIService(stepCtx, c, apiServiceName, res.CABundle, servingSvc); err != nil {
 			klog.ErrorS(err, "Failed to set the APIService caBundle")
 		}
-		if certDir != "" {
-			certFile := filepath.Join(certDir, CertKey)
-			keyFile := filepath.Join(certDir, KeyKey)
-			if _, err := WriteFileIfChanged(certFile, res.Cert); err != nil {
-				klog.ErrorS(err, "Failed to write renewed cert file", "path", certFile)
-			}
-			if _, err := WriteFileIfChanged(keyFile, res.Key); err != nil {
-				klog.ErrorS(err, "Failed to write renewed key file", "path", keyFile)
-			}
+		if certDir == "" {
+			return
+		}
+		if !trustedByAPIService(stepCtx, c, apiServiceName, res.CA, servingSvc) {
+			klog.InfoS("Keeping the served certificate until the APIService trusts the CA of the new one", "apiService", apiServiceName)
+			return
+		}
+		certFile := filepath.Join(certDir, CertKey)
+		keyFile := filepath.Join(certDir, KeyKey)
+		if _, err := WriteFileIfChanged(certFile, res.Cert); err != nil {
+			klog.ErrorS(err, "Failed to write renewed cert file", "path", certFile)
+		}
+		if _, err := WriteFileIfChanged(keyFile, res.Key); err != nil {
+			klog.ErrorS(err, "Failed to write renewed key file", "path", keyFile)
 		}
 	}, interval)
+}
+
+// trustedByAPIService reports whether a cert signed by ca can be served: the APIService
+// is missing, insecure, not the gateway's to manage (another Service, cert-manager, or
+// no permission to read it), or its caBundle holds ca. Any other read error means no.
+func trustedByAPIService(ctx context.Context, c client.Client, apiServiceName string, ca []byte, svc Service) bool {
+	apiService := &apiregistrationv1.APIService{}
+	if err := c.Get(ctx, types.NamespacedName{Name: apiServiceName}, apiService); err != nil {
+		return apierrors.IsNotFound(err) || apierrors.IsForbidden(err)
+	}
+	return apiService.Spec.InsecureSkipTLSVerify || !pointsAt(apiService, svc) || hasCertManagerAnnotation(apiService) ||
+		Covers(apiService.Spec.CABundle, ca)
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -215,6 +216,62 @@ var _ = Describe("Background reconciler", func() {
 			secret := &corev1.Secret{}
 			g.Expect(c.Get(ctx, secretKey, secret)).To(Succeed())
 			g.Expect(written).To(Equal(secret.Data[CertKey]))
+		}).Should(Succeed())
+	})
+
+	It("keeps serving the old certificate after a CA change until the APIService trusts the new CA", func() {
+		now := time.Now()
+		old, err := Generate(gatewayService.Hosts(), now.Add(-time.Hour), now.Add(2*time.Hour))
+		Expect(err).NotTo(HaveOccurred())
+		apiService := &apiregistrationv1.APIService{
+			ObjectMeta: metav1.ObjectMeta{Name: DefaultAPIServiceName},
+			Spec: apiregistrationv1.APIServiceSpec{
+				Service:  &apiregistrationv1.ServiceReference{Namespace: gatewayService.Namespace, Name: gatewayService.Name},
+				CABundle: old[CAKey],
+			},
+		}
+		var attempts atomic.Int32
+		var apiServerDown atomic.Bool
+		apiServerDown.Store(true)
+		c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(buildSchemeOrDie()).WithObjects(secretWith(old), apiService).Build(),
+			interceptor.Funcs{
+				Create: noCreate,
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, isAPIService := obj.(*apiregistrationv1.APIService); isAPIService {
+						attempts.Add(1)
+						if apiServerDown.Load() {
+							return apierrors.NewServiceUnavailable("apiserver is restarting")
+						}
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+		certDir := GinkgoT().TempDir()
+		certFile := filepath.Join(certDir, CertKey)
+		Expect(os.WriteFile(certFile, old[CertKey], 0o600)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(certDir, KeyKey), old[KeyKey], 0o600)).To(Succeed())
+		ctx, cancel := context.WithCancel(context.Background())
+		svc := gatewayService
+		done := make(chan struct{})
+		DeferCleanup(func() {
+			cancel()
+			Eventually(done).Should(BeClosed())
+		})
+
+		go func() {
+			defer close(done)
+			StartBackgroundReconciler(ctx, c, secretNamespace, secretName, &svc, DefaultAPIServiceName, certDir, 10*time.Millisecond)
+		}()
+
+		Eventually(attempts.Load).Should(BeNumerically(">=", 3))
+		Expect(storedSecret(c).Data[CAKey]).NotTo(Equal(old[CAKey]))
+		Expect(os.ReadFile(certFile)).To(Equal(old[CertKey]))
+
+		apiServerDown.Store(false)
+		Eventually(func(g Gomega) {
+			written, err := os.ReadFile(certFile)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(written).To(Equal(storedSecret(c).Data[CertKey]))
 		}).Should(Succeed())
 	})
 })

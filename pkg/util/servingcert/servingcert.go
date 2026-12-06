@@ -87,6 +87,8 @@ func (s Service) Hosts() []string {
 type Result struct {
 	// Cert and Key are the PEM serving cert and its private key.
 	Cert, Key []byte
+	// CA is the PEM CA that signed Cert.
+	CA []byte
 	// CABundle is what clients should trust: the CA, plus the previous CA while
 	// it is still within CAOverlap.
 	CABundle []byte
@@ -197,7 +199,7 @@ func resultFor(secret *corev1.Secret, now time.Time) *Result {
 			bundle = append(bundle, prev...)
 		}
 	}
-	return &Result{Cert: secret.Data[CertKey], Key: secret.Data[KeyKey], CABundle: bundle}
+	return &Result{Cert: secret.Data[CertKey], Key: secret.Data[KeyKey], CA: secret.Data[CAKey], CABundle: bundle}
 }
 
 // Check returns nil if data holds a key pair whose cert chains to the CA,
