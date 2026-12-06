@@ -278,6 +278,8 @@ provider returned last, plus the CAs it returned before and has stopped
 returning. Those older CAs stay for the CA retention, counted from the moment
 the newest CA was first seen. They are removed at the next describe after that.
 With a CA retention of 0 the bundle is exactly what the provider returned last.
+The bundle holds at most 16 CAs: those the provider returned last, then the
+newest older ones. A describe that returns more than 16 CAs counts as failed.
 After a restart the bundle holds only what the provider returns then. So when
 the cloud rotates the spoke's CA and the provider returns both CAs for a while,
 requests keep working through the switch.
@@ -293,10 +295,11 @@ because its body may not be replayable. It answers:
   - The CA bundle or the endpoint changed: `ProviderUnavailable` with
     `Retry-After: 1`. The next request uses the new bundle.
   - Nothing changed, or the cluster was already described this way in the last
-    minute: `CAMismatch`, with no retry hint. The message names the cluster and
+    minute and that describe succeeded: `CAMismatch`, with no retry hint. The message names the cluster and
     the endpoint. This points to a misconfiguration or to something intercepting
     the connection, not to a rotation.
-  - The describe failed: `ProviderUnavailable` with `Retry-After: 5`.
+  - The describe failed: `ProviderUnavailable` with `Retry-After: 5`. The same
+    answer is given until the next describe, a minute later.
 
 **Settings.** Three settings control the schedules. A flag sets the default for
 the hub. An annotation on the cluster Secret overrides it for one cluster. The
@@ -355,7 +358,8 @@ status:
 
 `observedAt` is the time the provider gives for its answer. It is absent when
 the provider gives none. At most 20 issues are kept, and each message is cut to
-256 characters. The provider's free-form details are not shown. The field is
+256 characters. The version and each issue's code and severity are cut to 64
+characters. The provider's free-form details are not shown. The field is
 absent until the gateway has described the cluster, and for a provider without
 the `describe` capability. Reads take it from memory and never call the
 provider.
