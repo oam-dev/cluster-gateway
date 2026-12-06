@@ -1,3 +1,7 @@
+// Package servingcert keeps the gateway's own serving certificate and its CA in a
+// Secret, renews them, and sets the caBundle of the gateway's APIService. It is not
+// the certificate of a credential provider pod: that is credential-providers/sdk/servingcert,
+// in another module, which holds a certificate in memory or reloads it from files.
 package servingcert
 
 import (
