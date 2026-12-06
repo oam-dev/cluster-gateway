@@ -19,3 +19,5 @@ ocmIntegration:
 featureGate:
   healthiness: false
   secretCache: false
+  # Serve the Provider credential type; also grants the token request RBAC it needs
+  clusterCredentialProviders: false
