@@ -313,6 +313,8 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 		return answer{}, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "cluster " + req.Cluster + ": " + err.Error()}
 	}
 	if a.cas = splitPEM(ca); len(a.cas) > maxCAs {
+		klog.ErrorS(nil, "Provider CA bundle refused", "provider", req.Provider, "cluster", req.Cluster,
+			"certificates", len(a.cas), "limit", maxCAs)
 		return answer{}, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider,
 			Message: fmt.Sprintf("cluster %s: the CA bundle holds %d certificates, more than %d", req.Cluster, len(a.cas), maxCAs)}
 	}

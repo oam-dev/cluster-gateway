@@ -437,6 +437,31 @@ var _ = Describe("Resolver describe schedule", func() {
 			Expect(f.logLines("Provider describe failed", `reason="ConfigInvalid"`)).To(Equal(1))
 		})
 
+		It("names the count and the cap when a first answer holds more than 16 CAs", func() {
+			many := make([][]byte, 17)
+			for i := range many {
+				many[i] = selfSignedCA()
+			}
+			rotate(many...)
+
+			_, err := f.resolver.Resolve(context.Background(), req)
+
+			Expect(err).To(MatchError(ContainSubstring("the CA bundle holds 17 certificates, more than 16")))
+			Expect(f.logLines("Provider CA bundle refused", "certificates=17", "limit=16")).To(Equal(1))
+		})
+
+		It("holds at most 16 CAs and does not panic when the answer alone holds more", func() {
+			e := &entry{desc: description{bundle: []heldCA{{pem: caA, firstSeen: f.clk.Now()}, {pem: caB, firstSeen: f.clk.Now()}}}}
+			a := answer{endpoint: "https://spoke.test"}
+			for range 20 {
+				a.cas = append(a.cas, selfSignedCA())
+			}
+
+			Expect(func() { e.described(a, f.clk.Now(), time.Hour) }).NotTo(Panic())
+
+			Expect(e.desc.bundle).To(HaveLen(16))
+		})
+
 		It("holds a CA the answer repeats once", func() {
 			f.mustResolve(req)
 			rotate(caB, caB)

@@ -106,7 +106,8 @@ func (e *entry) described(a answer, now time.Time, retention time.Duration) {
 		}
 	}
 	slices.SortStableFunc(retained, func(x, y heldCA) int { return y.firstSeen.Compare(x.firstSeen) })
-	bundle = append(bundle, retained[:min(len(retained), maxCAs-len(bundle))]...)
+	bundle = append(bundle, retained[:max(0, min(len(retained), maxCAs-len(bundle)))]...)
+	bundle = bundle[:min(len(bundle), maxCAs)]
 	var ca []byte
 	for _, c := range bundle {
 		ca = append(ca, c.pem...)
