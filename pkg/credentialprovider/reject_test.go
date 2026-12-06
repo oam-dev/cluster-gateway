@@ -21,9 +21,10 @@ var _ = Describe("Resolver.CertificateRejected", func() {
 	var req Request
 	BeforeEach(func() { req = f.request(Settings{}) })
 
-	rejected := func() *Error {
+	// rejected reports a rejected certificate for a request made with the bundle used.
+	rejected := func(used []byte) *Error {
 		GinkgoHelper()
-		err := f.resolver.CertificateRejected(context.Background(), req)
+		err := f.resolver.CertificateRejected(context.Background(), req, used)
 		var e *Error
 		Expect(errors.As(err, &e)).To(BeTrue(), "want *Error, got %v", err)
 		Expect(e.Provider).To(Equal(testProviderName))
@@ -36,11 +37,11 @@ var _ = Describe("Resolver.CertificateRejected", func() {
 	}
 
 	It("asks the cloud and has the request retried in a second when the CA bundle changed", func() {
-		f.mustResolve(req)
+		used := f.mustResolve(req).CA
 		next := selfSignedCA()
 		f.cloud.SetCA(next)
 
-		e := rejected()
+		e := rejected(used)
 
 		Expect(e.Reason).To(Equal(ReasonProviderUnavailable))
 		Expect(e.RetryAfterSeconds).To(Equal(int32(1)))
@@ -51,12 +52,12 @@ var _ = Describe("Resolver.CertificateRejected", func() {
 	})
 
 	It("has the request retried in a second when the endpoint changed", func() {
-		f.mustResolve(req)
+		used := f.mustResolve(req).CA
 		f.prov.set(func() {
 			f.prov.description = &v1alpha1.ClusterDescription{Endpoint: "https://moved.fake.invalid", CaPem: f.spokeCA}
 		})
 
-		e := rejected()
+		e := rejected(used)
 
 		Expect(e.Reason).To(Equal(ReasonProviderUnavailable))
 		Expect(e.RetryAfterSeconds).To(Equal(int32(1)))
@@ -64,9 +65,9 @@ var _ = Describe("Resolver.CertificateRejected", func() {
 	})
 
 	It("returns CAMismatch, naming the cluster and the endpoint, when the cloud returns the same CA", func() {
-		f.mustResolve(req)
+		used := f.mustResolve(req).CA
 
-		e := rejected()
+		e := rejected(used)
 
 		Expect(e.Reason).To(Equal(ReasonCAMismatch))
 		Expect(e.Message).To(And(ContainSubstring("spoke"), ContainSubstring("https://spoke.fake.invalid")))
@@ -75,37 +76,37 @@ var _ = Describe("Resolver.CertificateRejected", func() {
 	})
 
 	It("asks the cloud at most once a minute per cluster", func() {
-		f.mustResolve(req)
-		Expect(rejected().Reason).To(Equal(ReasonCAMismatch))
+		used := f.mustResolve(req).CA
+		Expect(rejected(used).Reason).To(Equal(ReasonCAMismatch))
 		f.cloud.SetCA(selfSignedCA())
 
 		f.clk.Step(time.Minute - time.Millisecond)
-		Expect(rejected().Reason).To(Equal(ReasonCAMismatch))
+		Expect(rejected(used).Reason).To(Equal(ReasonCAMismatch))
 		Expect(f.describeCalls()).To(Equal(2))
 
 		f.clk.Step(time.Millisecond)
-		e := rejected()
+		e := rejected(used)
 		Expect(e.Reason).To(Equal(ReasonProviderUnavailable))
 		Expect(e.RetryAfterSeconds).To(Equal(int32(1)))
 		Expect(f.describeCalls()).To(Equal(3))
 	})
 
 	It("shares one describe between concurrent callers", func() {
-		f.mustResolve(req)
+		used := f.mustResolve(req).CA
 		f.cloud.SetCA(selfSignedCA())
 		hold, entered := make(chan struct{}), make(chan struct{}, 1)
 		f.prov.set(func() { f.prov.describeHold, f.prov.describeEntered = hold, entered })
 		first := make(chan Reason, 1)
 		go func() {
 			defer GinkgoRecover()
-			first <- rejected().Reason
+			first <- rejected(used).Reason
 		}()
 		Eventually(entered).Should(Receive())
 		var wg sync.WaitGroup
 		for range 9 {
 			wg.Go(func() {
 				defer GinkgoRecover()
-				rejected()
+				rejected(used)
 			})
 		}
 
@@ -120,7 +121,7 @@ var _ = Describe("Resolver.CertificateRejected", func() {
 		first := f.mustResolve(req)
 		f.prov.set(func() { f.prov.describeErr = status.Error(codes.Unavailable, "cloud throttled") })
 
-		e := rejected()
+		e := rejected(first.CA)
 
 		Expect(e.Reason).To(Equal(ReasonProviderUnavailable))
 		Expect(e.RetryAfterSeconds).To(Equal(int32(0)))
@@ -129,9 +130,32 @@ var _ = Describe("Resolver.CertificateRejected", func() {
 	})
 
 	It("returns ProviderUnavailable without a provider call when nothing is held for the cluster", func() {
-		e := rejected()
+		e := rejected(nil)
 
 		Expect(e.Reason).To(Equal(ReasonProviderUnavailable))
 		Expect(f.describeCalls()).To(Equal(0))
+	})
+
+	It("has the request retried in a second, without a provider call, when the bundle changed since the request used it", func() {
+		stale := f.mustResolve(req).CA
+		f.cloud.SetCA(selfSignedCA())
+		Expect(rejected(stale).RetryAfterSeconds).To(Equal(int32(1)))
+		Expect(f.describeCalls()).To(Equal(2))
+
+		e := rejected(stale)
+
+		Expect(e.Reason).To(Equal(ReasonProviderUnavailable))
+		Expect(e.RetryAfterSeconds).To(Equal(int32(1)))
+		Expect(f.describeCalls()).To(Equal(2))
+	})
+
+	It("returns the error Resolve would return when the cluster's provider-config is no longer valid", func() {
+		used := f.mustResolve(req).CA
+		req.Config = []byte("not json")
+
+		e := rejected(used)
+
+		Expect(e.Reason).To(Equal(ReasonConfigInvalid))
+		Expect(f.describeCalls()).To(Equal(1))
 	})
 })
