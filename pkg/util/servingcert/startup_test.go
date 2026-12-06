@@ -112,6 +112,27 @@ var _ = Describe("Startup", func() {
 		Entry("field empty", []byte{}),
 	)
 
+	It("keeps trusting the CA in the APIService for the overlap when the Secret lost its CA", func() {
+		now := time.Now()
+		old, err := Generate(gatewayService.Hosts(), now.Add(-time.Hour), now.Add(ServingValidity))
+		Expect(err).NotTo(HaveOccurred())
+		live := apiService()
+		live.Spec.InsecureSkipTLSVerify = false
+		live.Spec.CABundle = old[CAKey]
+		c := newClient(interceptor.Funcs{Create: noCreate}, secretWith(nil), live)
+
+		Expect(run(c)).To(Succeed())
+
+		stored := storedSecret(c)
+		Expect(stored.Data[CAKey]).NotTo(Equal(old[CAKey]))
+		Expect(stored.Data[PreviousCAKey]).To(Equal(old[CAKey]))
+		Expect(stored.Annotations).To(HaveKey(PreviousCAUntilAnnotation))
+		updated := &apiregistrationv1.APIService{}
+		Expect(c.Get(ctx, types.NamespacedName{Name: DefaultAPIServiceName}, updated)).To(Succeed())
+		Expect(Covers(updated.Spec.CABundle, old[CAKey])).To(BeTrue())
+		Expect(Covers(updated.Spec.CABundle, stored.Data[CAKey])).To(BeTrue())
+	})
+
 	It("retries a Secret failure and serves once it clears", func() {
 		failures := 3
 		c := newClient(interceptor.Funcs{

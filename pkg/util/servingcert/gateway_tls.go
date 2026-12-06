@@ -206,11 +206,22 @@ func ensureServingSecret(ctx context.Context, c client.Client, secretNamespace, 
 		svc = &Service{Namespace: ref.Namespace, Name: ref.Name}
 	}
 
-	res, err := EnsureSecret(ctx, c, secretNamespace, secretName, *svc)
+	res, err := ensureSecret(ctx, c, secretNamespace, secretName, *svc, trustedCABundle(ctx, c, apiServiceName, *svc))
 	if err != nil {
 		return nil, Service{}, err
 	}
 	return res, *svc, nil
+}
+
+// trustedCABundle returns the caBundle of the APIService if the gateway manages it, and
+// nil if not or if it cannot be read.
+func trustedCABundle(ctx context.Context, c client.Client, apiServiceName string, svc Service) []byte {
+	apiService := &apiregistrationv1.APIService{}
+	if err := c.Get(ctx, types.NamespacedName{Name: apiServiceName}, apiService); err != nil ||
+		!pointsAt(apiService, svc) || hasCertManagerAnnotation(apiService) {
+		return nil
+	}
+	return apiService.Spec.CABundle
 }
 
 // reconcileAPIService sets the caBundle of the APIService, unless it is missing, does

@@ -98,6 +98,12 @@ type Result struct {
 // It creates, renews or replaces the cert as necessary. It is safe to call from
 // multiple replicas concurrently.
 func EnsureSecret(ctx context.Context, c client.Client, namespace, name string, svc Service) (*Result, error) {
+	return ensureSecret(ctx, c, namespace, name, svc, nil)
+}
+
+// ensureSecret is EnsureSecret. When it replaces a CA and the Secret holds no CA that is
+// still valid, it keeps trusting the valid CAs in trusted (what clients trust now) instead.
+func ensureSecret(ctx context.Context, c client.Client, namespace, name string, svc Service, trusted []byte) (*Result, error) {
 	var result *Result
 	isRace := func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }
 	err := retry.OnError(retry.DefaultRetry, isRace, func() error {
@@ -123,7 +129,7 @@ func EnsureSecret(ctx context.Context, c client.Client, namespace, name string, 
 			secret = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
 		}
 
-		if err = renew(secret, svc.Hosts(), now); err != nil {
+		if err = renew(secret, svc.Hosts(), trusted, now); err != nil {
 			return err
 		}
 		if found {
@@ -150,12 +156,16 @@ func EnsureSecret(ctx context.Context, c client.Client, namespace, name string, 
 }
 
 // renew puts a new serving cert into the Secret. If the CA in the Secret is
-// usable, that CA signs the cert. If not, a new CA replaces it and signs the cert.
-func renew(secret *corev1.Secret, hosts []string, now time.Time) error {
+// usable, that CA signs the cert. If not, a new CA replaces it and signs the cert,
+// and the old CA, or else trusted, stays trusted for CAOverlap.
+func renew(secret *corev1.Secret, hosts []string, trusted []byte, now time.Time) error {
 	if secret.Data == nil {
 		secret.Data = map[string][]byte{}
 	}
 	oldCA := secret.Data[CAKey]
+	if len(certsIn(oldCA, now)) == 0 {
+		oldCA = trusted
+	}
 	data := secret.Data
 	if caUsable(data, now) != nil {
 		ca, err := generateCA(hosts[0], now.Add(-time.Hour), now.Add(Validity))
