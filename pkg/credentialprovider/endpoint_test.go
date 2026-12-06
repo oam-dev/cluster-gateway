@@ -46,6 +46,10 @@ var _ = Describe("CheckEndpoint", func() {
 		Entry("a name with a port", "https://spoke.example.com:443"),
 		Entry("a private IPv4 address", "https://10.0.0.5"),
 		Entry("a private IPv4 address with a port", "https://192.168.1.1:6443"),
+		Entry("a name with a trailing dot", "https://spoke.example.com.:443"),
+		Entry("a name that starts with digits", "https://1password.example.com"),
+		Entry("a name whose labels are digits but not the last", "https://10.0.0.5.nip.example.com"),
+		Entry("the shared address space next to the Alibaba metadata address", "https://100.100.100.201"),
 	)
 
 	DescribeTable("refuses",
@@ -74,6 +78,20 @@ var _ = Describe("CheckEndpoint", func() {
 		Entry("IPv6 multicast", "https://[ff02::1]", ca, "address ff02::1 is denied"),
 		Entry("IPv4-mapped loopback", "https://[::ffff:127.0.0.1]", ca, "address ::ffff:127.0.0.1 is denied"),
 		Entry("IPv4-mapped metadata address", "https://[::ffff:169.254.169.254]", ca, "address ::ffff:169.254.169.254 is denied"),
+		Entry("localhost with two trailing dots", "https://localhost..", ca, "localhost is denied"),
+		Entry("a name under .localhost", "https://api.LocalHost", ca, "localhost is denied"),
+		Entry("a name under .localhost with a trailing dot", "https://spoke.localhost.:6443", ca, "localhost is denied"),
+		Entry("loopback with a trailing dot", "https://127.0.0.1.", ca, "address 127.0.0.1 is denied"),
+		Entry("loopback as one decimal number", "https://2130706433", ca, "not a valid IP address"),
+		Entry("loopback in short form", "https://127.1", ca, "not a valid IP address"),
+		Entry("loopback in hex", "https://0x7f.1", ca, "not a valid IP address"),
+		Entry("loopback as one hex number", "https://0x7F000001", ca, "not a valid IP address"),
+		Entry("loopback in octal", "https://0177.0.0.1", ca, "not a valid IP address"),
+		Entry("this network", "https://0.1.2.3", ca, "address 0.1.2.3 is denied"),
+		Entry("the IPv6 cloud metadata address", "https://[fd00:ec2::254]", ca, "address fd00:ec2::254 is denied"),
+		Entry("the IPv6 cloud metadata address with a zone", "https://[fd00:ec2::254%25eth0]", ca, "address fd00:ec2::254%eth0 is denied"),
+		Entry("the Alibaba Cloud metadata address", "https://100.100.100.200", ca, "address 100.100.100.200 is denied"),
+		Entry("the IPv4-mapped Alibaba Cloud metadata address", "https://[::ffff:100.100.100.200]", ca, "address ::ffff:100.100.100.200 is denied"),
 	)
 
 	It("does not echo a password from the endpoint", func() {

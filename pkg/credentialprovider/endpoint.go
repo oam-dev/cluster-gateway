@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -17,12 +19,26 @@ var (
 	dialDenied   = isDenied
 )
 
-// isDenied reports whether an address is loopback, link-local unicast, unspecified or multicast,
-// including the IPv4-mapped forms. Private ranges are allowed: EKS private endpoints live there.
-func isDenied(a netip.Addr) bool {
-	a = a.Unmap()
-	return a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() || a.IsMulticast()
+// deniedPrefixes are refused besides loopback, link-local, unspecified and multicast: "this network", and the
+// metadata addresses outside link-local (AWS over IPv6, Alibaba Cloud).
+var deniedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("fd00:ec2::254/128"),
+	netip.MustParsePrefix("100.100.100.200/32"),
 }
+
+// isDenied reports whether an address is loopback, link-local unicast, unspecified, multicast or in
+// deniedPrefixes, including the IPv4-mapped and zoned forms. Private ranges are allowed: EKS private endpoints live there.
+func isDenied(a netip.Addr) bool {
+	a = a.Unmap().WithZone("")
+	if a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() || a.IsMulticast() {
+		return true
+	}
+	return slices.ContainsFunc(deniedPrefixes, func(p netip.Prefix) bool { return p.Contains(a) })
+}
+
+// numericLabel matches a last label that some resolvers read as part of an IPv4 address (127.1, 2130706433, 0x7f.1).
+var numericLabel = regexp.MustCompile(`(?i)^([0-9]+|0x[0-9a-f]*)$`)
 
 // CheckEndpoint validates an endpoint URL and a CA returned by a provider.
 func CheckEndpoint(endpoint string, caPEM []byte) error {
@@ -37,15 +53,19 @@ func CheckEndpoint(endpoint string, caPEM []byte) error {
 	if u.User != nil {
 		return fmt.Errorf("endpoint %s: user info is not allowed", u.Redacted())
 	}
-	host := u.Hostname()
+	host := strings.ToLower(strings.TrimRight(u.Hostname(), "."))
 	if host == "" {
 		return fmt.Errorf("endpoint %s: no host", u.Redacted())
 	}
-	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return fmt.Errorf("endpoint %s: host localhost is denied", u.Redacted())
 	}
-	if a, err := netip.ParseAddr(host); err == nil && isDenied(a) {
-		return fmt.Errorf("endpoint %s: address %s is denied (loopback, link-local, unspecified or multicast)", u.Redacted(), a)
+	a, err := netip.ParseAddr(host)
+	switch {
+	case err == nil && isDenied(a):
+		return fmt.Errorf("endpoint %s: address %s is denied (loopback, link-local, unspecified, multicast or cloud metadata)", u.Redacted(), a)
+	case err != nil && numericLabel.MatchString(host[strings.LastIndex(host, ".")+1:]):
+		return fmt.Errorf("endpoint %s: numeric host is not a valid IP address", u.Redacted())
 	}
 	if !x509.NewCertPool().AppendCertsFromPEM(caPEM) {
 		return fmt.Errorf("endpoint %s: CA holds no PEM certificate", u.Redacted())
@@ -70,7 +90,7 @@ func DialContext(ctx context.Context, network, address string) (net.Conn, error)
 	}
 	for _, ia := range addrs {
 		if a, ok := netip.AddrFromSlice(ia.IP); !ok || dialDenied(a) {
-			return nil, fmt.Errorf("host %s resolves to denied address %s (loopback, link-local, unspecified or multicast)", host, ia.String())
+			return nil, fmt.Errorf("host %s resolves to denied address %s (loopback, link-local, unspecified, multicast or cloud metadata)", host, ia.String())
 		}
 	}
 	var d net.Dialer
