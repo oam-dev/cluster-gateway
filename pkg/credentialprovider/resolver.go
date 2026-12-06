@@ -176,6 +176,12 @@ func (r *Resolver) fetch(ctx context.Context, reg *registration, req Request, co
 	a.Token = cred.GetToken()
 	a.ClientCertificate = cred.GetClientCertificate().GetCertPem()
 	a.ClientKey = cred.GetClientCertificate().GetKeyPem()
+	isToken := a.Token != "" && len(a.ClientCertificate) == 0 && len(a.ClientKey) == 0
+	isPair := a.Token == "" && len(a.ClientCertificate) > 0 && len(a.ClientKey) > 0
+	if !isToken && !isPair {
+		return Access{}, time.Time{}, &Error{Reason: ReasonProviderIncompatible, Provider: req.Provider,
+			Message: "GetCredential: the credential for cluster " + req.Cluster + " is neither a token nor a complete certificate and key"}
+	}
 	return a, expiry, nil
 }
 

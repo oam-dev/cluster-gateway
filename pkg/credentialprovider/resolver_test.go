@@ -141,6 +141,28 @@ var _ = Describe("Resolver", func() {
 		Expect(a.ClientKey).To(Equal([]byte("key-pem")))
 	})
 
+	DescribeTable("refuses a credential that is neither a token nor a complete certificate and key, and keeps nothing",
+		func(cred *v1alpha1.Credential) {
+			prov.set(func() { prov.credential = cred })
+
+			_, err := resolver.Resolve(context.Background(), request())
+
+			e := expectError(err, ReasonProviderIncompatible)
+			Expect(strings.Contains(err.Error(), "PRIVATE-KEY-MATERIAL")).To(BeFalse(), "the error holds the client key")
+			Expect(e.Message).To(ContainSubstring("GetCredential"))
+			_, cached := resolver.Endpoint(request())
+			Expect(cached).To(BeFalse())
+		},
+		Entry("no value", &v1alpha1.Credential{}),
+		Entry("an empty token", &v1alpha1.Credential{Value: &v1alpha1.Credential_Token{}}),
+		Entry("a certificate without a key", &v1alpha1.Credential{Value: &v1alpha1.Credential_ClientCertificate{
+			ClientCertificate: &v1alpha1.ClientCertificate{CertPem: []byte("cert-pem")}}}),
+		Entry("a key without a certificate", &v1alpha1.Credential{Value: &v1alpha1.Credential_ClientCertificate{
+			ClientCertificate: &v1alpha1.ClientCertificate{KeyPem: []byte("PRIVATE-KEY-MATERIAL")}}}),
+		Entry("an empty certificate message", &v1alpha1.Credential{Value: &v1alpha1.Credential_ClientCertificate{
+			ClientCertificate: &v1alpha1.ClientCertificate{}}}),
+	)
+
 	It("refuses with FeatureDisabled while the gate is off, without a provider call", func() {
 		enabled.Store(false)
 
