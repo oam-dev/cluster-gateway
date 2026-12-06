@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -228,19 +229,19 @@ func serveStale(e entry, now time.Time) (Access, *Error) {
 // caData when the provider does not describe clusters.
 func (r *Resolver) describe(ctx context.Context, reg *registration, req Request, config []byte) (string, []byte, *Error) {
 	if reg.describe {
-		c, cctx, cancel, e := r.connect(ctx, reg, req.Provider)
+		cc, cctx, cancel, e := r.connect(ctx, reg, req.Provider)
 		if e != nil {
 			return "", nil, e
 		}
 		defer cancel()
-		d, err := c.DescribeCluster(cctx, &v1alpha1.DescribeClusterRequest{
+		d, err := v1alpha1.NewCredentialProviderClient(cc).DescribeCluster(cctx, &v1alpha1.DescribeClusterRequest{
 			Cluster: req.Cluster, ConfigJson: config, RequestId: newRequestID(), MaxAge: durationpb.New(describeMaxAge),
 		})
 		if err == nil {
 			return d.GetEndpoint(), d.GetCaPem(), nil
 		}
 		if status.Code(err) != codes.Unimplemented {
-			return "", nil, r.callError(req.Provider, "DescribeCluster", err)
+			return "", nil, r.callError(req.Provider, "DescribeCluster", cc, err)
 		}
 	}
 	var c struct {
@@ -259,23 +260,23 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 }
 
 func (r *Resolver) getCredential(ctx context.Context, reg *registration, req Request, config []byte, endpoint string) (*v1alpha1.Credential, *Error) {
-	c, cctx, cancel, e := r.connect(ctx, reg, req.Provider)
+	cc, cctx, cancel, e := r.connect(ctx, reg, req.Provider)
 	if e != nil {
 		return nil, e
 	}
 	defer cancel()
-	cred, err := c.GetCredential(cctx, &v1alpha1.CredentialRequest{
+	cred, err := v1alpha1.NewCredentialProviderClient(cc).GetCredential(cctx, &v1alpha1.CredentialRequest{
 		Cluster: req.Cluster, ConfigJson: config, Endpoint: endpoint, RequestId: newRequestID(), TriggeredBy: req.TriggeredBy,
 	})
 	if err != nil {
-		return nil, r.callError(req.Provider, "GetCredential", err)
+		return nil, r.callError(req.Provider, "GetCredential", cc, err)
 	}
 	return cred, nil
 }
 
-// connect returns the provider's client and a call context that carries the gateway's token.
-func (r *Resolver) connect(ctx context.Context, reg *registration, provider string) (v1alpha1.CredentialProviderClient, context.Context, context.CancelFunc, *Error) {
-	c, e := r.clients.get(provider, reg)
+// connect returns the provider's connection and a call context that carries the gateway's token.
+func (r *Resolver) connect(ctx context.Context, reg *registration, provider string) (*grpc.ClientConn, context.Context, context.CancelFunc, *Error) {
+	cc, e := r.clients.get(provider, reg)
 	if e != nil {
 		return nil, nil, nil, e
 	}
@@ -284,15 +285,18 @@ func (r *Resolver) connect(ctx context.Context, reg *registration, provider stri
 		return nil, nil, nil, &Error{Reason: ReasonProviderUnavailable, Provider: provider, Message: "request a token: " + err.Error()}
 	}
 	cctx, cancel := callContext(ctx, token)
-	return c, cctx, cancel, nil
+	return cc, cctx, cancel, nil
 }
 
 // callError maps a gRPC error to the reason the design's error table names. A provider that refused the
-// gateway's token gets a new one on the next call.
-func (r *Resolver) callError(provider, method string, err error) *Error {
+// gateway's token gets a new one on the next call; after UNAVAILABLE the next call dials again.
+func (r *Resolver) callError(provider, method string, cc *grpc.ClientConn, err error) *Error {
 	st := status.Convert(err)
-	if st.Code() == codes.Unauthenticated {
+	switch st.Code() {
+	case codes.Unauthenticated:
 		r.tokens.forget(provider)
+	case codes.Unavailable:
+		r.clients.reset(provider, cc)
 	}
 	reason := ReasonProviderUnavailable
 	switch st.Code() {

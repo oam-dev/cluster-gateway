@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	authnv1 "k8s.io/api/authentication/v1"
@@ -93,6 +94,26 @@ type testProvider struct {
 	credential    *v1alpha1.Credential
 	hold          chan struct{} // when set, GetCredential waits for it to close
 	entered       chan struct{} // receives once per GetCredential that reached the hold
+	// When refuseFirstConn is set, every call on the first connection seen answers UNAVAILABLE, as a provider
+	// pod that lost its Lease does while it keeps its connections open.
+	refuseFirstConn bool
+	firstConn       string
+}
+
+func (p *testProvider) notLeader(ctx context.Context) error {
+	pr, _ := peer.FromContext(ctx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.refuseFirstConn {
+		return nil
+	}
+	if p.firstConn == "" {
+		p.firstConn = pr.Addr.String()
+	}
+	if pr.Addr.String() == p.firstConn {
+		return status.Error(codes.Unavailable, "not the leader")
+	}
+	return nil
 }
 
 // startTestProvider listens on addr ("127.0.0.1:0" for any port) with a fresh CA.
@@ -126,6 +147,9 @@ func (p *testProvider) calls() (describes []*v1alpha1.DescribeClusterRequest, cr
 }
 
 func (p *testProvider) DescribeCluster(ctx context.Context, r *v1alpha1.DescribeClusterRequest) (*v1alpha1.ClusterDescription, error) {
+	if err := p.notLeader(ctx); err != nil {
+		return nil, err
+	}
 	if err := p.authn.Authenticate(ctx); err != nil {
 		return nil, err
 	}
@@ -147,6 +171,9 @@ func (p *testProvider) DescribeCluster(ctx context.Context, r *v1alpha1.Describe
 }
 
 func (p *testProvider) GetCredential(ctx context.Context, r *v1alpha1.CredentialRequest) (*v1alpha1.Credential, error) {
+	if err := p.notLeader(ctx); err != nil {
+		return nil, err
+	}
 	if err := p.authn.Authenticate(ctx); err != nil {
 		return nil, err
 	}

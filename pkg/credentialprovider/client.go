@@ -13,16 +13,22 @@ import (
 
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
-
-	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
 )
 
 // callTimeout bounds each provider call and each shared round of work.
 const callTimeout = 10 * time.Second
 
-// clients keeps one gRPC connection per provider, rebuilt when the registration's endpoint or CA changes.
+// connectParams caps the reconnect backoff at 5 seconds (gRPC's default goes up to 2 minutes), so a provider
+// that is back is used soon.
+var connectParams = grpc.ConnectParams{
+	Backoff:           backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 5 * time.Second},
+	MinConnectTimeout: 20 * time.Second,
+}
+
+// clients keeps one gRPC connection per provider, rebuilt when a newer registration has another endpoint or CA.
 type clients struct {
 	mu    sync.Mutex
 	conns map[string]*providerConn
@@ -31,6 +37,7 @@ type clients struct {
 type providerConn struct {
 	endpoint string
 	ca       []byte
+	seq      uint64 // the newest registration seen for the connection
 	cc       *grpc.ClientConn
 }
 
@@ -38,12 +45,15 @@ func newClients() *clients {
 	return &clients{conns: map[string]*providerConn{}}
 }
 
-func (c *clients) get(provider string, reg *registration) (v1alpha1.CredentialProviderClient, *Error) {
+func (c *clients) get(provider string, reg *registration) (*grpc.ClientConn, *Error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if pc := c.conns[provider]; pc != nil {
-		if pc.endpoint == reg.endpoint && bytes.Equal(pc.ca, reg.ca) {
-			return v1alpha1.NewCredentialProviderClient(pc.cc), nil
+		// A caller holding an older registration uses the connection of the newer one, so two callers do not
+		// close each other's connection in turn.
+		if pc.seq > reg.seq || pc.endpoint == reg.endpoint && bytes.Equal(pc.ca, reg.ca) {
+			pc.seq = max(pc.seq, reg.seq)
+			return pc.cc, nil
 		}
 		_ = pc.cc.Close() // calls still running on the old connection fail as Canceled
 		delete(c.conns, provider)
@@ -64,12 +74,23 @@ func (c *clients) get(provider string, reg *registration) (v1alpha1.CredentialPr
 		RootCAs:    pool,
 		ServerName: host,
 		MinVersion: tls.VersionTLS12,
-	})))
+	})), grpc.WithNoProxy(), grpc.WithConnectParams(connectParams))
 	if err != nil {
 		return nil, notRegistered("endpoint %q: %v", reg.endpoint, err)
 	}
-	c.conns[provider] = &providerConn{endpoint: reg.endpoint, ca: reg.ca, cc: cc}
-	return v1alpha1.NewCredentialProviderClient(cc), nil
+	c.conns[provider] = &providerConn{endpoint: reg.endpoint, ca: reg.ca, seq: reg.seq, cc: cc}
+	return cc, nil
+}
+
+// reset closes and forgets the provider's connection if it still is cc, so the next call dials again through
+// the Service. A provider pod that lost leadership answers UNAVAILABLE but keeps its connections open.
+func (c *clients) reset(provider string, cc *grpc.ClientConn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pc := c.conns[provider]; pc != nil && pc.cc == cc {
+		_ = pc.cc.Close()
+		delete(c.conns, provider)
+	}
 }
 
 // callContext carries the bearer token and the call deadline.

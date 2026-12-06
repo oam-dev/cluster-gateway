@@ -606,6 +606,16 @@ var _ = Describe("Resolver", func() {
 		})
 	})
 
+	It("dials again after UNAVAILABLE, so a provider that lost leadership but kept the connection is left", func() {
+		prov.set(func() { prov.refuseFirstConn = true })
+		resolveError(request(), ReasonProviderUnavailable)
+
+		a := mustResolve(request())
+
+		Expect(a.Token).To(HavePrefix(fakeTokenPrefix))
+		expectCalls(1, 1)
+	})
+
 	It("builds a new connection when the registration CA changes", func() {
 		mustResolve(request())
 		prov.server.Stop()
