@@ -181,7 +181,11 @@ func certificateFailure(err error) bool {
 
 // recordingTLS returns tlsConfig with the spoke's certificate verified by VerifyConnection, as crypto/tls verifies
 // it, so that a failure is also stored in failed: the upgrade path wraps its dial error as text, which loses the type.
+// A config without a name to check, or one that does not verify, is returned unchanged to crypto/tls.
 func recordingTLS(tlsConfig *tls.Config, host string, failed *error) *tls.Config {
+	if tlsConfig == nil || tlsConfig.InsecureSkipVerify || (tlsConfig.ServerName == "" && host == "") {
+		return tlsConfig
+	}
 	c := tlsConfig.Clone()
 	if c.ServerName == "" {
 		c.ServerName = host
