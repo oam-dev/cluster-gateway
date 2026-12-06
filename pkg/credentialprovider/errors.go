@@ -1,6 +1,7 @@
 package credentialprovider
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 
@@ -17,6 +18,8 @@ const (
 	ReasonProviderUnavailable   Reason = "ProviderUnavailable"
 	ReasonAccessDenied          Reason = "AccessDenied"
 	ReasonConfigInvalid         Reason = "ConfigInvalid"
+	// ReasonCAMismatch: the spoke's certificate does not verify against the CA bundle the provider returns.
+	ReasonCAMismatch Reason = "CAMismatch"
 )
 
 // Error is the only error type Resolve returns. Message never holds credential material.
@@ -24,6 +27,8 @@ type Error struct {
 	Reason   Reason
 	Provider string
 	Message  string
+	// RetryAfterSeconds is the retry hint of a ProviderUnavailable error; zero means 5.
+	RetryAfterSeconds int32
 
 	code      string // the gRPC code when a provider call failed, for the log
 	requestID string // the request_id of the provider call the error came from, for the log
@@ -49,7 +54,7 @@ func (e *Error) Status() *metav1.Status {
 		s.Code = http.StatusForbidden
 		s.Reason = metav1.StatusReasonForbidden
 	case ReasonProviderUnavailable:
-		s.Details.RetryAfterSeconds = 5
+		s.Details.RetryAfterSeconds = cmp.Or(e.RetryAfterSeconds, 5)
 	}
 	return s
 }

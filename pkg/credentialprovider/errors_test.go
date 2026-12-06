@@ -37,5 +37,12 @@ var _ = Describe("Error", func() {
 		Entry("ProviderUnavailable", ReasonProviderUnavailable, int32(http.StatusServiceUnavailable), metav1.StatusReasonServiceUnavailable, int32(5)),
 		Entry("AccessDenied", ReasonAccessDenied, int32(http.StatusForbidden), metav1.StatusReasonForbidden, int32(0)),
 		Entry("ConfigInvalid", ReasonConfigInvalid, int32(http.StatusServiceUnavailable), metav1.StatusReasonServiceUnavailable, int32(0)),
+		Entry("CAMismatch", ReasonCAMismatch, int32(http.StatusServiceUnavailable), metav1.StatusReasonServiceUnavailable, int32(0)),
 	)
+
+	It("uses the retry hint of a ProviderUnavailable error", func() {
+		err := &Error{Reason: ReasonProviderUnavailable, Provider: "aws", Message: "the CA bundle changed", RetryAfterSeconds: 1}
+
+		Expect(err.Status().Details.RetryAfterSeconds).To(Equal(int32(1)))
+	})
 })
