@@ -12,6 +12,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes"
@@ -19,6 +20,10 @@ import (
 	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/schema"
 )
+
+// describeMaxAge lets the provider answer DescribeCluster from its own cache: half its default describe interval of
+// 5 minutes, so a gateway restart or a new replica does not ask the cloud once per cluster.
+const describeMaxAge = 150 * time.Second
 
 type Options struct {
 	Enabled  func() bool          // the ClusterCredentialProviders gate
@@ -228,7 +233,9 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 			return "", nil, e
 		}
 		defer cancel()
-		d, err := c.DescribeCluster(cctx, &v1alpha1.DescribeClusterRequest{Cluster: req.Cluster, ConfigJson: config, RequestId: newRequestID()})
+		d, err := c.DescribeCluster(cctx, &v1alpha1.DescribeClusterRequest{
+			Cluster: req.Cluster, ConfigJson: config, RequestId: newRequestID(), MaxAge: durationpb.New(describeMaxAge),
+		})
 		if err == nil {
 			return d.GetEndpoint(), d.GetCaPem(), nil
 		}

@@ -122,6 +122,8 @@ var _ = Describe("Resolver", func() {
 		Expect(c[0].GetRequestId()).NotTo(BeEmpty())
 		Expect(d[0].GetRequestId()).NotTo(BeEmpty())
 		Expect(c[0].GetRequestId()).NotTo(Equal(d[0].GetRequestId()))
+		Expect(d[0].GetMaxAge()).NotTo(BeNil())
+		Expect(d[0].GetMaxAge().AsDuration()).To(Equal(150 * time.Second))
 	})
 
 	It("passes a client certificate credential through", func() {
