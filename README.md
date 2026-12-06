@@ -149,8 +149,12 @@ as before (a self-signed certificate in memory, or `--tls-cert-file`).
   failure here is logged and does not stop the gateway.
 - Every resync period it repeats both steps. The served certificate is reloaded
   from the directory when it changes. An APIService annotated for cert-manager
-  injection is left alone.
-- When the CA is replaced, the old CA stays in the `caBundle` for 24 hours.
+  injection is left alone, and the gateway logs that once.
+- When the CA is replaced, the old CA stays in the `caBundle` for 24 hours. If
+  the Secret holds no usable CA any more (emptied or overwritten), the CAs in
+  the APIService's `caBundle` take the old CA's place. A replica serves a
+  certificate from a new CA only once the APIService trusts that CA; until then
+  it keeps serving the one it has.
 - Several replicas are safe: the Secret is written with optimistic concurrency,
   so one replica wins and the others adopt its certificate.
 
@@ -188,14 +192,22 @@ With the mode on, the chart passes the flags, mounts an `emptyDir` at
 works), grants the Role `cluster-gateway-serving-cert` (`get`, `update` on the
 Secret by name) and, in its ClusterRole, `get` and `update` on the APIService
 `v1alpha1.cluster.core.oam.dev` (its name is fixed by the group and version the
-gateway serves), and creates the
-empty Secret unless one already exists. The Secret carries
-`helm.sh/resource-policy: keep`, so upgrades and `helm uninstall` leave it, and
-the CA, in place; delete it by hand after an uninstall. The chart's
+gateway serves), and creates the empty Secret unless one already exists. The
+Secret carries `helm.sh/resource-policy: keep`, so an upgrade leaves it, and the
+CA, in place. `helm uninstall` skips the Secret but deletes the
+`secretNamespace` Namespace, which the chart creates, and the Secret goes with
+it: the next install starts with a new CA. The chart's
 `cluster-gateway-secret-reader` Role grants `get`, `list`, `watch` and `update`
 on Secrets in `secretNamespace`, for the cluster Secrets; no Role of the chart
-lets the gateway create, patch or delete a Secret. An upgrade with `--reuse-values` from values
-without a `tls` block leaves the mode off.
+lets the gateway create, patch or delete a Secret. The gateway container has a
+readiness probe on `/readyz`, so a new pod is not Ready before its certificate
+is in place. An upgrade with `--reuse-values` from values without a `tls` block
+leaves the mode off.
+
+The first upgrade from a chart without this mode switches the APIService to
+verified TLS as soon as the first new pod starts, while the old pods still
+serve their in-memory self-signed certificate. Until those pods terminate,
+which takes seconds, requests the Service sends to them fail verification.
 
 To switch from cert-manager to this mode, delete the cert-manager
 `Certificate` and its Secret first: a cert-manager Secret has no `ca` key, so
