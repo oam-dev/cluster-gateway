@@ -21,9 +21,11 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/gbytes"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
@@ -32,6 +34,8 @@ import (
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/apiserver/pkg/endpoints/request"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/klog/v2"
+	"k8s.io/klog/v2/textlogger"
 	"k8s.io/utils/pointer"
 
 	"github.com/oam-dev/cluster-gateway/pkg/common"
@@ -60,15 +64,22 @@ func (specAuthorizer) Authorize(context.Context, authorizer.Attributes) (authori
 	return specDecision, "", nil
 }
 
-// fakeResolver stands in for the server's ProviderResolver: Resolve answers with access or err, Endpoint with
-// endpoint, and both record what they were asked.
+// fakeResolver stands in for the server's ProviderResolver: Resolve answers with access or err, Describe with
+// description, CertificateRejected with reject, and each records what it was asked.
 type fakeResolver struct {
-	mu        sync.Mutex
-	access    ProviderAccess
-	err       error
-	endpoint  string
-	requests  []ProviderRequest
-	endpoints []ProviderRequest
+	mu          sync.Mutex
+	access      ProviderAccess
+	err         error
+	description ProviderDescription
+	reject      func(usedCA []byte) error // runs under mu
+	requests    []ProviderRequest
+	endpoints   []ProviderRequest
+	rejections  []rejection
+}
+
+type rejection struct {
+	req    ProviderRequest
+	usedCA []byte
 }
 
 func (f *fakeResolver) Resolve(_ context.Context, req ProviderRequest) (*ProviderAccess, error) {
@@ -82,11 +93,24 @@ func (f *fakeResolver) Resolve(_ context.Context, req ProviderRequest) (*Provide
 	return &a, nil
 }
 
-func (f *fakeResolver) Endpoint(req ProviderRequest) string {
+func (f *fakeResolver) Describe(req ProviderRequest) ProviderDescription {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.endpoints = append(f.endpoints, req)
-	return f.endpoint
+	return f.description
+}
+
+func (f *fakeResolver) CertificateRejected(_ context.Context, req ProviderRequest, usedCA []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rejections = append(f.rejections, rejection{req, usedCA})
+	return f.reject(usedCA)
+}
+
+func (f *fakeResolver) rejected() []rejection {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]rejection(nil), f.rejections...)
 }
 
 func (f *fakeResolver) set(fn func()) {
@@ -150,7 +174,10 @@ func useProviderSpecs() (*fakeResolver, *k8sfake.Clientset) {
 	})
 	options.OCMIntegration, config.SecretNamespace, config.AuthorizateProxySubpath = false, testNamespace, false
 
-	resolver := &fakeResolver{endpoint: "", access: ProviderAccess{Endpoint: providerSpoke, CA: []byte("provider-ca"), Token: providerToken}}
+	resolver := &fakeResolver{
+		access: ProviderAccess{Endpoint: providerSpoke, CA: []byte("provider-ca"), Token: providerToken},
+		reject: func([]byte) error { return providerStatusError(503, "CAMismatch", 0) },
+	}
 	client := k8sfake.NewClientset(providerClusterSecret(ClusterEndpointTypeConst, map[string][]byte{
 		"provider":        []byte(providerName),
 		"provider-config": []byte(providerConfig),
@@ -191,12 +218,13 @@ var _ = Describe("Provider credential type", func() {
 	})
 
 	Context("reads", func() {
-		expectTypeOnly := func(gw *ClusterGateway, address string) {
+		expectTypeOnly := func(gw *ClusterGateway, held ProviderDescription) {
 			Expect(gw.Spec.Access.Credential).To(Equal(&ClusterAccessCredential{Type: CredentialTypeProvider}))
-			Expect(gw.Spec.Access.Endpoint).To(Equal(&ClusterEndpoint{Type: ClusterEndpointTypeConst, Const: &ClusterEndpointConst{Address: address}}))
+			Expect(gw.Spec.Access.Endpoint).To(Equal(&ClusterEndpoint{Type: ClusterEndpointTypeConst, Const: &ClusterEndpointConst{Address: held.Endpoint, CABundle: held.CA}}))
+			Expect(gw.Status.Cloud).To(Equal(held.Cloud))
 			raw, err := json.Marshal(gw)
 			Expect(err).NotTo(HaveOccurred())
-			for _, field := range append(credentialFieldNames, "caBundle", "insecure") {
+			for _, field := range append(credentialFieldNames, "insecure") {
 				Expect(string(raw)).NotTo(ContainSubstring(`"` + field + `"`))
 			}
 		}
@@ -213,18 +241,27 @@ var _ = Describe("Provider credential type", func() {
 
 		It("Get, List and health show the type only, no endpoint, and resolve nothing", func() {
 			for _, gw := range readAll() {
-				expectTypeOnly(gw, "")
+				expectTypeOnly(gw, ProviderDescription{})
 			}
 			Expect(resolver.resolved()).To(BeEmpty())
 		})
 
-		It("show the endpoint the resolver already holds, still with the type only", func() {
-			resolver.set(func() { resolver.endpoint = providerSpoke })
+		It("show the endpoint, the CA bundle and the cloud status the resolver already holds, still with the type only", func() {
+			held := ProviderDescription{Endpoint: providerSpoke, CA: []byte("ca-old\nca-new\n"), Cloud: &ClusterGatewayCloudStatus{
+				Phase: "Updating", Version: "1.35",
+				Issues:     []ClusterGatewayCloudIssue{{Code: "NodeGroupDegraded", Message: "one node group is degraded", Severity: "Warning"}},
+				ObservedAt: &metav1.Time{Time: time.Date(2026, 12, 1, 10, 15, 0, 0, time.UTC)},
+			}}
+			resolver.set(func() { resolver.description = held })
 
 			for _, gw := range readAll() {
-				expectTypeOnly(gw, providerSpoke)
+				expectTypeOnly(gw, held)
+				raw, err := json.Marshal(gw.Status)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(string(raw)).To(ContainSubstring(`"cloud":{"phase":"Updating","version":"1.35","issues":[{"code":"NodeGroupDegraded","message":"one node group is degraded","severity":"Warning"}],"observedAt":"2026-12-01T10:15:00Z"}`))
 			}
 			Expect(resolver.resolved()).To(BeEmpty())
+			Expect(resolver.rejected()).To(BeEmpty())
 			Expect(resolver.peeked()).To(ContainElement(ProviderRequest{Cluster: providerCluster, Provider: providerName, Config: []byte(providerConfig)}))
 		})
 
@@ -235,7 +272,7 @@ var _ = Describe("Provider credential type", func() {
 			}))
 
 			for _, gw := range readAll() {
-				expectTypeOnly(gw, "")
+				expectTypeOnly(gw, ProviderDescription{})
 			}
 			Expect(resolver.resolved()).To(BeEmpty())
 		})
@@ -244,8 +281,70 @@ var _ = Describe("Provider credential type", func() {
 			SetProviderResolver(nil)
 
 			for _, gw := range readAll() {
-				expectTypeOnly(gw, "")
+				expectTypeOnly(gw, ProviderDescription{})
 			}
+		})
+	})
+
+	Context("settings", func() {
+		withAnnotations := func(annotations map[string]string) {
+			secret := providerClusterSecret(ClusterEndpointTypeConst, map[string][]byte{
+				"provider":        []byte(providerName),
+				"provider-config": []byte(providerConfig),
+			})
+			secret.Annotations = annotations
+			useClusterSecret(secret)
+		}
+		settings := func() ProviderSettings {
+			GinkgoHelper()
+			_, err := storage.getWithCredential(caller, providerCluster)
+			Expect(err).NotTo(HaveOccurred())
+			got := resolver.resolved()
+			return got[len(got)-1].Settings
+		}
+
+		It("passes the cluster Secret's annotations as the cluster's settings", func() {
+			withAnnotations(map[string]string{
+				AnnotationTokenRefreshInterval: "2m",
+				AnnotationDescribeInterval:     "90s",
+				AnnotationCARetention:          "12h",
+			})
+
+			Expect(settings()).To(Equal(ProviderSettings{TokenRefreshInterval: 2 * time.Minute, DescribeInterval: 90 * time.Second, CARetention: pointer.Duration(12 * time.Hour)}))
+		})
+
+		It("passes no settings without annotations, and a CA retention of 0 as 0", func() {
+			Expect(settings()).To(Equal(ProviderSettings{}))
+
+			withAnnotations(map[string]string{AnnotationCARetention: "0"})
+
+			Expect(settings()).To(Equal(ProviderSettings{CARetention: pointer.Duration(0)}))
+		})
+
+		It("passes a negative value on, for the resolver to refuse", func() {
+			withAnnotations(map[string]string{AnnotationDescribeInterval: "-1m"})
+
+			Expect(settings()).To(Equal(ProviderSettings{DescribeInterval: -time.Minute}))
+		})
+
+		It("ignores a value that is not a Go duration, with one log line per cluster and value", func() {
+			log := gbytes.NewBuffer()
+			klog.SetLogger(textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(log))))
+			DeferCleanup(klog.ClearLogger)
+			withAnnotations(map[string]string{
+				AnnotationTokenRefreshInterval: "every-now-and-then",
+				AnnotationDescribeInterval:     "90s",
+				AnnotationCARetention:          "a-week",
+			})
+
+			for range 3 {
+				Expect(settings()).To(Equal(ProviderSettings{DescribeInterval: 90 * time.Second}))
+			}
+
+			lines := strings.Split(strings.TrimSpace(string(log.Contents())), "\n")
+			Expect(lines).To(HaveLen(2))
+			Expect(lines).To(ContainElement(And(ContainSubstring(providerCluster), ContainSubstring(AnnotationTokenRefreshInterval), ContainSubstring("every-now-and-then"))))
+			Expect(lines).To(ContainElement(And(ContainSubstring(providerCluster), ContainSubstring(AnnotationCARetention), ContainSubstring("a-week"))))
 		})
 	})
 

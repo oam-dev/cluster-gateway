@@ -282,8 +282,9 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating tls config %s", cluster.Name))
 		return
 	}
+	provider := cluster.Spec.Access.Credential.Type == CredentialTypeProvider
 	var rt http.RoundTripper
-	if cluster.Spec.Access.Credential.Type == CredentialTypeProvider {
+	if provider {
 		rt, err = transport.HTTPWrappersForConfig(transportCfg, providerTransport(time.Now(), cluster.Name, transportCfg, tlsConfig))
 	} else {
 		rt, err = restclient.TransportFor(cfg)
@@ -310,8 +311,14 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating upgrader client %s", cluster.Name))
 		return
 	}
+	// A certificate the upgrade path refused; its dial error reaches the responder as text only.
+	var upgradeRejected error
+	upgradeTLS := tlsConfig
+	if provider {
+		upgradeTLS = recordingTLS(tlsConfig, urlAddr.Hostname(), &upgradeRejected)
+	}
 	upgrading := utilnet.SetOldTransportDefaults(&http.Transport{
-		TLSClientConfig: tlsConfig,
+		TLSClientConfig: upgradeTLS,
 		DialContext:     cfg.Dial,
 		Proxy:           cfg.Proxy,
 	})
@@ -324,6 +331,9 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 	proxy.Transport = rt
 	proxy.FlushInterval = defaultFlushInterval
 	proxy.Responder = ErrorResponderFunc(func(w http.ResponseWriter, req *http.Request, err error) {
+		if provider && (upgradeRejected != nil || certificateFailure(err)) {
+			err = certificateRejected(req.Context(), cluster, err)
+		}
 		p.responder.Error(err)
 	})
 	proxy.ServeHTTP(writer, newReq)

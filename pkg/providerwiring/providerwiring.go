@@ -37,6 +37,7 @@ func install(ctx context.Context, identity credentialprovider.Identity) v1alpha1
 		Secrets:  listRegistrations,
 		Client:   singleton.GetKubeClient(),
 		Identity: identity,
+		Defaults: defaults(),
 	})
 	v1alpha1.SetProviderResolver(resolver{r})
 	go func() {
@@ -48,17 +49,23 @@ func install(ctx context.Context, identity credentialprovider.Identity) v1alpha1
 	return resolver{r}
 }
 
+// defaults are the hub defaults the flags set.
+func defaults() credentialprovider.Settings {
+	retention := config.CARetention
+	return credentialprovider.Settings{
+		TokenRefreshInterval: config.TokenRefreshInterval,
+		DescribeInterval:     config.DescribeInterval,
+		CARetention:          &retention,
+	}
+}
+
 // resolver adapts the credential resolver to v1alpha1.ProviderResolver.
 type resolver struct{ r *credentialprovider.Resolver }
 
 func (a resolver) Resolve(ctx context.Context, req v1alpha1.ProviderRequest) (*v1alpha1.ProviderAccess, error) {
 	access, err := a.r.Resolve(ctx, toRequest(req))
 	if err != nil {
-		var e *credentialprovider.Error
-		if errors.As(err, &e) {
-			return nil, &apierrors.StatusError{ErrStatus: *e.Status()}
-		}
-		return nil, apierrors.NewInternalError(err)
+		return nil, statusError(err)
 	}
 	return &v1alpha1.ProviderAccess{
 		Endpoint:          access.Endpoint,
@@ -69,13 +76,37 @@ func (a resolver) Resolve(ctx context.Context, req v1alpha1.ProviderRequest) (*v
 	}, nil
 }
 
-func (a resolver) Endpoint(req v1alpha1.ProviderRequest) string {
+func (a resolver) Describe(req v1alpha1.ProviderRequest) v1alpha1.ProviderDescription {
 	d, _ := a.r.Describe(toRequest(req))
-	return d.Endpoint
+	out := v1alpha1.ProviderDescription{Endpoint: d.Endpoint, CA: d.CA}
+	if c := d.Cloud; c != nil {
+		out.Cloud = &v1alpha1.ClusterGatewayCloudStatus{Phase: c.Phase, Version: c.Version}
+		for _, i := range c.Issues {
+			out.Cloud.Issues = append(out.Cloud.Issues, v1alpha1.ClusterGatewayCloudIssue{Code: i.Code, Message: i.Message, Severity: i.Severity})
+		}
+		if !c.ObservedAt.IsZero() {
+			out.Cloud.ObservedAt = &metav1.Time{Time: c.ObservedAt}
+		}
+	}
+	return out
+}
+
+func (a resolver) CertificateRejected(ctx context.Context, req v1alpha1.ProviderRequest, usedCA []byte) error {
+	return statusError(a.r.CertificateRejected(ctx, toRequest(req), usedCA))
+}
+
+// statusError returns a resolver error as the API status the proxy subresource answers with, retry hint included.
+func statusError(err error) error {
+	var e *credentialprovider.Error
+	if errors.As(err, &e) {
+		return &apierrors.StatusError{ErrStatus: *e.Status()}
+	}
+	return apierrors.NewInternalError(err)
 }
 
 func toRequest(req v1alpha1.ProviderRequest) credentialprovider.Request {
-	return credentialprovider.Request{Cluster: req.Cluster, Provider: req.Provider, Config: req.Config, TriggeredBy: req.TriggeredBy}
+	return credentialprovider.Request{Cluster: req.Cluster, Provider: req.Provider, Config: req.Config, TriggeredBy: req.TriggeredBy,
+		Settings: credentialprovider.Settings(req.Settings)}
 }
 
 // listRegistrations lists the provider's registration Secrets in the secret namespace, through the Secret

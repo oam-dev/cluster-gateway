@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"net"
 	"net/http"
@@ -31,6 +32,8 @@ import (
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/transport"
+
+	"github.com/oam-dev/cluster-gateway/pkg/util/singleton"
 )
 
 // ProviderRequest asks the credential provider of a Provider cluster for access to it.
@@ -39,6 +42,22 @@ type ProviderRequest struct {
 	Provider    string // Secret key "provider"
 	Config      []byte // Secret key "provider-config"
 	TriggeredBy string // user of the proxied request, audit only
+	Settings    ProviderSettings
+}
+
+// ProviderSettings are the cluster's own settings, from the annotations of its Secret. A zero value means the
+// hub default.
+type ProviderSettings struct {
+	TokenRefreshInterval time.Duration
+	DescribeInterval     time.Duration
+	CARetention          *time.Duration
+}
+
+// ProviderDescription is what the resolver holds for a Provider cluster from its provider's last description.
+type ProviderDescription struct {
+	Endpoint string
+	CA       []byte                     // the CA bundle, PEM
+	Cloud    *ClusterGatewayCloudStatus // nil when the provider gave none
 }
 
 // ProviderAccess is what the credential provider returned for a Provider cluster.
@@ -56,8 +75,11 @@ type ProviderResolver interface {
 	// Resolve returns the access to a cluster. Every error it returns is an *apierrors.StatusError, which the
 	// proxy subresource hands to the caller as it is.
 	Resolve(ctx context.Context, req ProviderRequest) (*ProviderAccess, error)
-	// Endpoint returns the endpoint already held for a cluster without calling a provider, empty if none.
-	Endpoint(req ProviderRequest) string
+	// Describe returns what is already held for a cluster without calling a provider, zero if nothing.
+	Describe(req ProviderRequest) ProviderDescription
+	// CertificateRejected is called after the cluster's certificate failed verification against usedCA, the CA
+	// bundle of the failed request. It returns the *apierrors.StatusError to answer the request with.
+	CertificateRejected(ctx context.Context, req ProviderRequest, usedCA []byte) error
 }
 
 var providerResolver atomic.Pointer[ProviderResolver]
@@ -146,6 +168,57 @@ func providerTransport(now time.Time, cluster string, tc *transport.Config, tlsC
 	})
 	providerTransports.m[cluster] = cachedTransport{key: key, rt: rt, lastUsed: now}
 	return rt
+}
+
+// certificateFailure tells whether a round trip failed because the spoke's certificate did not verify.
+func certificateFailure(err error) bool {
+	var unknownAuthority x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var hostname x509.HostnameError
+	var verification *tls.CertificateVerificationError
+	return errors.As(err, &unknownAuthority) || errors.As(err, &invalid) || errors.As(err, &hostname) || errors.As(err, &verification)
+}
+
+// recordingTLS returns tlsConfig with the spoke's certificate verified by VerifyConnection, as crypto/tls verifies
+// it, so that a failure is also stored in failed: the upgrade path wraps its dial error as text, which loses the type.
+func recordingTLS(tlsConfig *tls.Config, host string, failed *error) *tls.Config {
+	c := tlsConfig.Clone()
+	if c.ServerName == "" {
+		c.ServerName = host
+	}
+	roots, name := c.RootCAs, c.ServerName
+	// The built-in verification is replaced, not dropped: VerifyConnection below runs the same checks.
+	c.InsecureSkipVerify = true
+	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
+			return errors.New("tls: the spoke sent no certificate")
+		}
+		opts := x509.VerifyOptions{Roots: roots, DNSName: name, Intermediates: x509.NewCertPool()}
+		for _, ic := range cs.PeerCertificates[1:] {
+			opts.Intermediates.AddCert(ic)
+		}
+		if _, err := cs.PeerCertificates[0].Verify(opts); err != nil {
+			*failed = &tls.CertificateVerificationError{UnverifiedCertificates: cs.PeerCertificates, Err: err}
+			return *failed
+		}
+		return nil
+	}
+	return c
+}
+
+// certificateRejected answers a request to a Provider cluster whose certificate failed verification with the status
+// the resolver gives for the CA bundle the request used. The cluster Secret is read again for the request's
+// settings; when that or the resolver is not available, err is answered as before.
+func certificateRejected(ctx context.Context, cluster *ClusterGateway, err error) error {
+	resolver, secrets := getProviderResolver(), singleton.GetSecretControl()
+	if resolver == nil || secrets == nil {
+		return err
+	}
+	secret, getErr := secrets.Get(ctx, cluster.Name)
+	if getErr != nil {
+		return err
+	}
+	return resolver.CertificateRejected(ctx, providerRequest(secret), cluster.Spec.Access.Endpoint.Const.CABundle)
 }
 
 // truncateName keeps at most the 63 characters a valid provider name can have.

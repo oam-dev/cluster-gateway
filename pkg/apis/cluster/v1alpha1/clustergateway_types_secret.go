@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/apiserver/pkg/registry/rest"
@@ -47,6 +49,13 @@ var _ rest.Lister = &ClusterGateway{}
 const (
 	AnnotationKeyClusterGatewayStatusHealthy       = "status.cluster.core.oam.dev/healthy"
 	AnnotationKeyClusterGatewayStatusHealthyReason = "status.cluster.core.oam.dev/healthy-reason"
+)
+
+// The settings of a Provider cluster. Each is a Go duration and overrides the hub default for the cluster.
+const (
+	AnnotationTokenRefreshInterval = "cluster.core.oam.dev/token-refresh-interval"
+	AnnotationDescribeInterval     = "cluster.core.oam.dev/describe-interval"
+	AnnotationCARetention          = "cluster.core.oam.dev/ca-retention"
 )
 
 // credentialResolver resolves a ClusterGateway together with the credential
@@ -281,22 +290,21 @@ func convert(ctx context.Context, caData []byte, apiServerEndpoint string, insec
 
 // convertProvider builds a ClusterGateway for a Provider cluster. The endpoint, CA and credential come from the
 // credential provider, never from the Secret or a ManagedCluster, and the endpoint is never insecure. With
-// withCredential false no provider is called: the endpoint is shown only when the resolver already holds it.
+// withCredential false no provider is called: the endpoint, the CA bundle and the cloud status are shown only
+// when the resolver already holds them.
 func convertProvider(ctx context.Context, secret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
-	req := ProviderRequest{
-		Cluster:  secret.Name,
-		Provider: strings.TrimSuffix(string(secret.Data["provider"]), "\n"),
-		Config:   bytes.TrimSuffix(secret.Data["provider-config"], []byte("\n")),
-	}
+	req := providerRequest(secret)
 	// The name becomes part of a label selector and of the registration Secret's name.
 	validName := len(validation.IsDNS1123Label(req.Provider)) == 0
 	resolver := getProviderResolver()
 	endpoint := &ClusterEndpointConst{}
 	credential := &ClusterAccessCredential{Type: CredentialTypeProvider}
+	var cloud *ClusterGatewayCloudStatus
 	switch {
 	case !withCredential:
 		if resolver != nil && validName {
-			endpoint.Address = resolver.Endpoint(req)
+			d := resolver.Describe(req)
+			endpoint.Address, endpoint.CABundle, cloud = d.Endpoint, d.CA, d.Cloud
 		}
 	case req.Provider == "":
 		return nil, providerStatus("ConfigInvalid", "", "cluster "+secret.Name+": missing secret data key: provider", 0)
@@ -326,8 +334,44 @@ func convertProvider(ctx context.Context, secret *v1.Secret, withCredential bool
 			Endpoint:   &ClusterEndpoint{Type: ClusterEndpointTypeConst, Const: endpoint},
 			Credential: credential,
 		}},
+		Status: ClusterGatewayStatus{Cloud: cloud},
 	}
 	return withStatus(c, secret)
+}
+
+// providerRequest names a Provider cluster to the resolver, with the settings its Secret's annotations hold.
+func providerRequest(secret *v1.Secret) ProviderRequest {
+	req := ProviderRequest{
+		Cluster:  secret.Name,
+		Provider: strings.TrimSuffix(string(secret.Data["provider"]), "\n"),
+		Config:   bytes.TrimSuffix(secret.Data["provider-config"], []byte("\n")),
+	}
+	req.Settings.TokenRefreshInterval, _ = annotationDuration(secret, AnnotationTokenRefreshInterval)
+	req.Settings.DescribeInterval, _ = annotationDuration(secret, AnnotationDescribeInterval)
+	if d, ok := annotationDuration(secret, AnnotationCARetention); ok {
+		req.Settings.CARetention = &d
+	}
+	return req
+}
+
+// loggedAnnotations holds the annotation values already logged as unparsable, so each is logged once per cluster.
+var loggedAnnotations sync.Map
+
+// annotationDuration reads a duration annotation of a cluster Secret. A value that does not parse is ignored, with
+// one log line per cluster and value. A negative value is passed on: the resolver ignores and logs it.
+func annotationDuration(secret *v1.Secret, key string) (time.Duration, bool) {
+	v, ok := secret.Annotations[key]
+	if !ok {
+		return 0, false
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		if _, logged := loggedAnnotations.LoadOrStore(secret.Name+"\x00"+key+"\x00"+v, true); !logged {
+			klog.InfoS("Ignoring an annotation that is not a Go duration; the hub default applies", "cluster", secret.Name, "annotation", key, "value", v)
+		}
+		return 0, false
+	}
+	return d, true
 }
 
 // withStatus adds the health status and the proxy configuration the Secret's annotations hold.
