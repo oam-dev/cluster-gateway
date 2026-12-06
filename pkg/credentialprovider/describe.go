@@ -17,6 +17,7 @@ import (
 
 const (
 	maxIssues   = 20          // the cloud issues kept per cluster
+	maxCAs      = 16          // the CAs held per cluster, and the most an answer may return
 	forcedEvery = time.Minute // at most one describe per cluster after a rejected certificate
 )
 
@@ -74,8 +75,8 @@ func (d description) dueAt(interval time.Duration) time.Time {
 	return d.retryAt
 }
 
-// described applies an answer. A CA the answer did not return stays for retention after the newest CA held or
-// returned was first seen.
+// described applies an answer of at most maxCAs CAs. A CA the answer did not return stays for retention after the
+// newest CA held or returned was first seen, newest first, while fewer than maxCAs are held.
 func (e *entry) described(a answer, now time.Time, retention time.Duration) {
 	bundle := make([]heldCA, 0, len(a.cas)+len(e.desc.bundle))
 	var newest time.Time
@@ -85,6 +86,9 @@ func (e *entry) described(a answer, now time.Time, retention time.Duration) {
 		}
 	}
 	for _, p := range a.cas {
+		if slices.ContainsFunc(bundle, func(c heldCA) bool { return bytes.Equal(c.pem, p) }) {
+			continue
+		}
 		c := heldCA{pem: p, firstSeen: now}
 		if i := slices.IndexFunc(e.desc.bundle, func(h heldCA) bool { return bytes.Equal(h.pem, p) }); i >= 0 {
 			c.firstSeen = e.desc.bundle[i].firstSeen
@@ -94,11 +98,14 @@ func (e *entry) described(a answer, now time.Time, retention time.Duration) {
 		}
 		bundle = append(bundle, c)
 	}
+	var retained []heldCA
 	for _, h := range e.desc.bundle {
 		if now.Before(newest.Add(retention)) && !slices.ContainsFunc(bundle, func(c heldCA) bool { return bytes.Equal(c.pem, h.pem) }) {
-			bundle = append(bundle, h)
+			retained = append(retained, h)
 		}
 	}
+	slices.SortStableFunc(retained, func(x, y heldCA) int { return y.firstSeen.Compare(x.firstSeen) })
+	bundle = append(bundle, retained[:min(len(retained), maxCAs-len(bundle))]...)
 	var ca []byte
 	for _, c := range bundle {
 		ca = append(ca, c.pem...)

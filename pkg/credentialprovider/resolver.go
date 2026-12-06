@@ -310,7 +310,10 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 	if err := CheckEndpoint(a.endpoint, ca); err != nil {
 		return answer{}, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "cluster " + req.Cluster + ": " + err.Error()}
 	}
-	a.cas = splitPEM(ca)
+	if a.cas = splitPEM(ca); len(a.cas) > maxCAs {
+		return answer{}, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider,
+			Message: fmt.Sprintf("cluster %s: the CA bundle holds %d certificates, more than %d", req.Cluster, len(a.cas), maxCAs)}
+	}
 	return a, nil
 }
 

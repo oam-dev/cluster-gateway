@@ -2,6 +2,7 @@ package credentialprovider
 
 import (
 	"encoding/base64"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -298,6 +299,49 @@ var _ = Describe("Resolver describe schedule", func() {
 			f.clk.Step(interval)
 			resolveAndSettle()
 			Expect(described().CA).To(Equal(caA))
+		})
+
+		It("holds at most 16 CAs: the ones the provider returned, then the newest it dropped", func() {
+			f.mustResolve(req)
+			cas := [][]byte{caA}
+			for range 40 {
+				cas = append(cas, selfSignedCA())
+				rotate(cas[len(cas)-1])
+				f.clk.Step(interval)
+				resolveAndSettle()
+				held := splitPEM(described().CA)
+				Expect(len(held)).To(BeNumerically("<=", 16))
+				Expect(held[0]).To(Equal(cas[len(cas)-1]))
+			}
+
+			newest := slices.Clone(cas[len(cas)-16:])
+			slices.Reverse(newest)
+			Expect(described().CA).To(Equal(bundle(newest...)))
+		})
+
+		It("treats an answer with more than 16 CAs as a failed describe and keeps the description", func() {
+			first := f.mustResolve(req)
+			many := make([][]byte, 17)
+			for i := range many {
+				many[i] = selfSignedCA()
+			}
+			rotate(many...)
+			f.clk.Step(interval)
+
+			resolveAndSettle()
+
+			Expect(described().CA).To(Equal(first.CA))
+			Expect(f.logLines("Provider describe failed", `reason="ConfigInvalid"`)).To(Equal(1))
+		})
+
+		It("holds a CA the answer repeats once", func() {
+			f.mustResolve(req)
+			rotate(caB, caB)
+			f.clk.Step(interval)
+
+			resolveAndSettle()
+
+			Expect(described().CA).To(Equal(bundle(caB, caA)))
 		})
 
 		It("holds exactly what the provider returned with a retention of 0", func() {
