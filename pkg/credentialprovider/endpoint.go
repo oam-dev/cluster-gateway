@@ -25,10 +25,10 @@ var (
 )
 
 // deniedPrefixes are refused besides loopback, link-local, unspecified and multicast: "this network", and the
-// metadata addresses outside link-local (AWS over IPv6, Alibaba Cloud).
+// metadata addresses outside link-local (AWS's IPv6 service range, Alibaba Cloud).
 var deniedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("fd00:ec2::254/128"),
+	netip.MustParsePrefix("fd00:ec2::/32"),
 	netip.MustParsePrefix("100.100.100.200/32"),
 }
 
@@ -52,28 +52,29 @@ func CheckEndpoint(endpoint string, caPEM []byte) error {
 		// The parse error quotes the raw URL, which may carry a password.
 		return errors.New("endpoint is not a valid URL")
 	}
+	shown := truncate(u.Redacted())
 	if u.Scheme != "https" {
-		return fmt.Errorf("endpoint %s: scheme must be https", u.Redacted())
+		return fmt.Errorf("endpoint %s: scheme must be https", shown)
 	}
 	if u.User != nil {
-		return fmt.Errorf("endpoint %s: user info is not allowed", u.Redacted())
+		return fmt.Errorf("endpoint %s: user info is not allowed", shown)
 	}
 	host := strings.ToLower(strings.TrimRight(u.Hostname(), "."))
 	if host == "" {
-		return fmt.Errorf("endpoint %s: no host", u.Redacted())
+		return fmt.Errorf("endpoint %s: no host", shown)
 	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return fmt.Errorf("endpoint %s: host localhost is denied", u.Redacted())
+		return fmt.Errorf("endpoint %s: host localhost is denied", shown)
 	}
 	a, err := netip.ParseAddr(host)
 	switch {
 	case err == nil && isDenied(a):
-		return fmt.Errorf("endpoint %s: address %s is denied (loopback, link-local, unspecified, multicast or cloud metadata)", u.Redacted(), a)
+		return fmt.Errorf("endpoint %s: address %s is denied (loopback, link-local, unspecified, multicast or cloud metadata)", shown, a)
 	case err != nil && numericLabel.MatchString(host[strings.LastIndex(host, ".")+1:]):
-		return fmt.Errorf("endpoint %s: numeric host is not a valid IP address", u.Redacted())
+		return fmt.Errorf("endpoint %s: numeric host is not a valid IP address", shown)
 	}
 	if !x509.NewCertPool().AppendCertsFromPEM(caPEM) {
-		return fmt.Errorf("endpoint %s: CA holds no PEM certificate", u.Redacted())
+		return fmt.Errorf("endpoint %s: CA holds no PEM certificate", shown)
 	}
 	return nil
 }

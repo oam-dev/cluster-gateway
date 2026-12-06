@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -89,10 +90,19 @@ var _ = Describe("CheckEndpoint", func() {
 		Entry("loopback in octal", "https://0177.0.0.1", ca, "not a valid IP address"),
 		Entry("this network", "https://0.1.2.3", ca, "address 0.1.2.3 is denied"),
 		Entry("the IPv6 cloud metadata address", "https://[fd00:ec2::254]", ca, "address fd00:ec2::254 is denied"),
+		Entry("the AWS Pod Identity address", "https://[fd00:ec2::23]", ca, "address fd00:ec2::23 is denied"),
+		Entry("the AWS IPv6 DNS address", "https://[fd00:ec2::2]", ca, "address fd00:ec2::2 is denied"),
 		Entry("the IPv6 cloud metadata address with a zone", "https://[fd00:ec2::254%25eth0]", ca, "address fd00:ec2::254%eth0 is denied"),
 		Entry("the Alibaba Cloud metadata address", "https://100.100.100.200", ca, "address 100.100.100.200 is denied"),
 		Entry("the IPv4-mapped Alibaba Cloud metadata address", "https://[::ffff:100.100.100.200]", ca, "address ::ffff:100.100.100.200 is denied"),
 	)
+
+	It("quotes no more than 256 characters of the endpoint", func() {
+		err := CheckEndpoint("http://"+strings.Repeat("a", 1000)+".example.com", ca)
+
+		Expect(err).To(MatchError(ContainSubstring("scheme must be https")))
+		Expect(len(err.Error())).To(BeNumerically("<", 300))
+	})
 
 	It("does not echo a password from the endpoint", func() {
 		err := CheckEndpoint("https://admin:s3cret@spoke.example.com", ca)
