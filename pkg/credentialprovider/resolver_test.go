@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -681,6 +682,43 @@ var _ = Describe("Resolver", func() {
 		Expect(a.Token).To(HavePrefix(fakeTokenPrefix))
 		expectCalls(1, 1)
 	})
+
+	It("builds a new connection when only the registration endpoint changes", func() {
+		mustResolve(request())
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		Expect(err).NotTo(HaveOccurred())
+		second := &countingListener{Listener: lis}
+		go func() { _ = prov.server.Serve(second) }() // same server and certificate, so the CA is unchanged
+		writeRegistration(client, "2", lis.Addr().String(), prov.ca, "credential,describe")
+		clk.Step(refreshAfter)
+
+		mustResolve(request())
+
+		Expect(second.accepted.Load()).To(Equal(int32(1)))
+		expectCalls(1, 2)
+	})
+
+	DescribeTable("never puts the client key in an error",
+		func(cred *v1alpha1.Credential) {
+			prov.set(func() { prov.credential = cred })
+
+			_, err := resolver.Resolve(context.Background(), request())
+
+			Expect(err).To(HaveOccurred())
+			Expect(strings.Contains(err.Error(), "PRIVATE-KEY-MATERIAL")).To(BeFalse(), "the error holds the client key")
+			var e *Error
+			Expect(errors.As(err, &e)).To(BeTrue())
+			Expect(strings.Contains(fmt.Sprintf("%+v", *e), "PRIVATE-KEY-MATERIAL")).To(BeFalse(), "the Error holds the client key")
+		},
+		Entry("an expired certificate and key", &v1alpha1.Credential{
+			Value: &v1alpha1.Credential_ClientCertificate{ClientCertificate: &v1alpha1.ClientCertificate{
+				CertPem: []byte("cert-pem"), KeyPem: []byte("PRIVATE-KEY-MATERIAL")}},
+			Expiration: timestamppb.New(time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)),
+		}),
+		Entry("a key without a certificate", &v1alpha1.Credential{
+			Value: &v1alpha1.Credential_ClientCertificate{ClientCertificate: &v1alpha1.ClientCertificate{KeyPem: []byte("PRIVATE-KEY-MATERIAL")}},
+		}),
+	)
 
 	It("builds a new connection when the registration CA changes", func() {
 		mustResolve(request())

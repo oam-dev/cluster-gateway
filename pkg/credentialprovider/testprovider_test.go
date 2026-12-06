@@ -272,3 +272,17 @@ func listRegistrations(client *k8sfake.Clientset) SecretLister {
 		return out, nil
 	}
 }
+
+// countingListener counts the connections it accepted.
+type countingListener struct {
+	net.Listener
+	accepted atomic.Int32
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted.Add(1)
+	}
+	return c, err
+}
