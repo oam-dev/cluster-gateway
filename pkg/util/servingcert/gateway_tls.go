@@ -18,6 +18,7 @@ import (
 	genericapiserver "k8s.io/apiserver/pkg/server"
 	genericoptions "k8s.io/apiserver/pkg/server/options"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/util/cert"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
@@ -349,12 +350,13 @@ func StartBackgroundReconciler(ctx context.Context, c client.Client, secretNames
 		if certDir == "" {
 			return
 		}
-		if !trustedByAPIService(stepCtx, c, apiServiceName, res.CA, servingSvc) {
+		certFile := filepath.Join(certDir, CertKey)
+		keyFile := filepath.Join(certDir, KeyKey)
+		if !sameCAOrExpiring(certFile, res.CA, time.Now().Add(interval)) &&
+			!trustedByAPIService(stepCtx, c, apiServiceName, res.CA, servingSvc) {
 			klog.InfoS("Keeping the served certificate until the APIService trusts the CA of the new one", "apiService", apiServiceName)
 			return
 		}
-		certFile := filepath.Join(certDir, CertKey)
-		keyFile := filepath.Join(certDir, KeyKey)
 		if _, err := WriteFileIfChanged(certFile, res.Cert); err != nil {
 			klog.ErrorS(err, "Failed to write renewed cert file", "path", certFile)
 		}
@@ -364,13 +366,40 @@ func StartBackgroundReconciler(ctx context.Context, c client.Client, secretNames
 	}, interval)
 }
 
+// sameCAOrExpiring reports whether a cert signed by ca can replace the one in certFile
+// without asking the APIService: no cert is served yet, the served cert is signed by ca
+// (already trusted), or the served cert expires before deadline (serving it fails anyway).
+func sameCAOrExpiring(certFile string, ca []byte, deadline time.Time) bool {
+	pemBytes, err := os.ReadFile(certFile)
+	if err != nil {
+		return true
+	}
+	served, err := cert.ParseCertsPEM(pemBytes)
+	if err != nil {
+		return true
+	}
+	if deadline.After(served[0].NotAfter) {
+		return true
+	}
+	signers, err := cert.ParseCertsPEM(ca)
+	if err != nil {
+		return false
+	}
+	for _, signer := range signers {
+		if served[0].CheckSignatureFrom(signer) == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // trustedByAPIService reports whether a cert signed by ca can be served: the APIService
-// is missing, insecure, not the gateway's to manage (another Service, cert-manager, or
-// no permission to read it), or its caBundle holds ca. Any other read error means no.
+// is missing, insecure, not the gateway's to manage (another Service or cert-manager), or
+// its caBundle holds ca. A read error, also Forbidden, means no.
 func trustedByAPIService(ctx context.Context, c client.Client, apiServiceName string, ca []byte, svc Service) bool {
 	apiService := &apiregistrationv1.APIService{}
 	if err := c.Get(ctx, types.NamespacedName{Name: apiServiceName}, apiService); err != nil {
-		return apierrors.IsNotFound(err) || apierrors.IsForbidden(err)
+		return apierrors.IsNotFound(err)
 	}
 	return apiService.Spec.InsecureSkipTLSVerify || !pointsAt(apiService, svc) || hasCertManagerAnnotation(apiService) ||
 		Covers(apiService.Spec.CABundle, ca)

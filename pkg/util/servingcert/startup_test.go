@@ -309,4 +309,145 @@ var _ = Describe("Background reconciler", func() {
 			g.Expect(written).To(Equal(storedSecret(c).Data[CertKey]))
 		}).Should(Succeed())
 	})
+
+	// run starts the loop over a Secret and a served certificate both holding served, with
+	// every APIService Get counted and answered by getAPIService, and every APIService
+	// Update answered by updateAPIService when it is set. It returns the client, the
+	// certificate file and the Get count.
+	run := func(served map[string][]byte, apiService *apiregistrationv1.APIService,
+		getAPIService func() error, updateAPIService func() error) (client.Client, string, *atomic.Int32) {
+		GinkgoHelper()
+		gets := &atomic.Int32{}
+		objs := []client.Object{secretWith(served)}
+		if apiService != nil {
+			objs = append(objs, apiService)
+		}
+		c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(buildSchemeOrDie()).WithObjects(objs...).Build(),
+			interceptor.Funcs{
+				Create: noCreate,
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, isAPIService := obj.(*apiregistrationv1.APIService); isAPIService {
+						gets.Add(1)
+						if err := getAPIService(); err != nil {
+							return err
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, isAPIService := obj.(*apiregistrationv1.APIService); isAPIService && updateAPIService != nil {
+						if err := updateAPIService(); err != nil {
+							return err
+						}
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+		certDir := GinkgoT().TempDir()
+		certFile := filepath.Join(certDir, CertKey)
+		Expect(os.WriteFile(certFile, served[CertKey], 0o600)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(certDir, KeyKey), served[KeyKey], 0o600)).To(Succeed())
+		ctx, cancel := context.WithCancel(context.Background())
+		svc := gatewayService
+		done := make(chan struct{})
+		DeferCleanup(func() {
+			cancel()
+			Eventually(done).Should(BeClosed())
+		})
+		go func() {
+			defer close(done)
+			StartBackgroundReconciler(ctx, c, secretNamespace, secretName, &svc, DefaultAPIServiceName, certDir, 10*time.Millisecond)
+		}()
+		return c, certFile, gets
+	}
+
+	forbidden := func() error {
+		return apierrors.NewForbidden(schema.GroupResource{Group: "apiregistration.k8s.io", Resource: "apiservices"}, DefaultAPIServiceName, nil)
+	}
+	unavailable := func() error { return apierrors.NewServiceUnavailable("apiserver is restarting") }
+	readable := func() error { return nil }
+
+	// expiringCA is a served certificate whose CA expires within RenewBefore, so the loop replaces the CA.
+	expiringCA := func() map[string][]byte {
+		GinkgoHelper()
+		now := time.Now()
+		served, err := Generate(gatewayService.Hosts(), now.Add(-time.Hour), now.Add(2*time.Hour))
+		Expect(err).NotTo(HaveOccurred())
+		return served
+	}
+
+	// expectNewCert waits until the served certificate is no longer old and is the one in the Secret.
+	expectNewCert := func(c client.Client, certFile string, old map[string][]byte) {
+		GinkgoHelper()
+		Eventually(func(g Gomega) {
+			written, err := os.ReadFile(certFile)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(written).NotTo(Equal(old[CertKey]))
+			g.Expect(written).To(Equal(storedSecret(c).Data[CertKey]))
+		}).Should(Succeed())
+	}
+
+	// expectOldCertAfterCAChange waits for several passes of the loop, then checks that the
+	// Secret holds a new CA while the served certificate is still the old one.
+	expectOldCertAfterCAChange := func(c client.Client, certFile string, gets *atomic.Int32, old map[string][]byte) {
+		GinkgoHelper()
+		Eventually(gets.Load).Should(BeNumerically(">=", 9))
+		Expect(storedSecret(c).Data[CAKey]).NotTo(Equal(old[CAKey]))
+		Expect(os.ReadFile(certFile)).To(Equal(old[CertKey]))
+	}
+
+	It("writes a renewed certificate signed by the CA it already serves, without asking the APIService", func() {
+		now := time.Now()
+		ca, err := generateCA(gatewayService.Name, now.Add(-time.Hour), now.Add(Validity))
+		Expect(err).NotTo(HaveOccurred())
+		served, err := issue(ca, gatewayService.Hosts(), now.Add(-time.Hour), now.Add(2*time.Hour))
+		Expect(err).NotTo(HaveOccurred())
+
+		c, certFile, _ := run(served, nil, unavailable, nil)
+
+		expectNewCert(c, certFile, served)
+		Expect(storedSecret(c).Data[CAKey]).To(Equal(ca[CAKey]))
+	})
+
+	It("keeps serving the old certificate after a CA change while it may not read the APIService", func() {
+		old := expiringCA()
+
+		c, certFile, gets := run(old, nil, forbidden, nil)
+
+		expectOldCertAfterCAChange(c, certFile, gets, old)
+	})
+
+	It("keeps serving the old certificate after a CA change while reading the APIService fails", func() {
+		old := expiringCA()
+
+		c, certFile, gets := run(old, nil, unavailable, nil)
+
+		expectOldCertAfterCAChange(c, certFile, gets, old)
+	})
+
+	It("replaces an expired served certificate even when it cannot tell whether the APIService trusts the new CA", func() {
+		now := time.Now()
+		expired, err := Generate(gatewayService.Hosts(), now.Add(-2*time.Hour), now.Add(-time.Hour))
+		Expect(err).NotTo(HaveOccurred())
+
+		c, certFile, _ := run(expired, nil, forbidden, nil)
+
+		expectNewCert(c, certFile, expired)
+	})
+
+	It("writes the certificate from a new CA at once when the APIService does not verify TLS", func() {
+		old := expiringCA()
+		insecure := &apiregistrationv1.APIService{
+			ObjectMeta: metav1.ObjectMeta{Name: DefaultAPIServiceName},
+			Spec: apiregistrationv1.APIServiceSpec{
+				Service:               &apiregistrationv1.ServiceReference{Namespace: gatewayService.Namespace, Name: gatewayService.Name},
+				InsecureSkipTLSVerify: true,
+			},
+		}
+
+		c, certFile, _ := run(old, insecure, readable, unavailable)
+
+		expectNewCert(c, certFile, old)
+		Expect(storedSecret(c).Data[CAKey]).NotTo(Equal(old[CAKey]))
+	})
 })
