@@ -273,3 +273,26 @@ var _ = Describe("install", func() {
 		Entry("provider down", func() { provider.fail(status.Error(codes.Unavailable, "cloud down")) }, int32(503), "ProviderUnavailable", int32(5)),
 	)
 })
+
+type closer struct{ closed bool }
+
+func (c *closer) Close() { c.closed = true }
+
+type errCloser struct{ closed bool }
+
+func (c *errCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+var _ = Describe("closeResolver", func() {
+	It("closes a resolver with either Close signature", func() {
+		plain, withErr := &closer{}, &errCloser{}
+
+		closeResolver(plain)
+		closeResolver(withErr)
+
+		Expect(plain.closed).To(BeTrue())
+		Expect(withErr.closed).To(BeTrue())
+	})
+})

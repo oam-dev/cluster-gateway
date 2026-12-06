@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apiserver/pkg/server"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/klog/v2"
 
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
 	"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1"
@@ -75,9 +76,15 @@ func toRequest(req v1alpha1.ProviderRequest) credentialprovider.Request {
 }
 
 // closeResolver closes the resolver's provider connections.
-// shortcut: Resolver.Close is added in a parallel change; until it is there this closes nothing.
+// shortcut: Resolver.Close is added in a parallel change with a signature not known here; until it is there
+// this closes nothing. Once it is, call it directly.
 func closeResolver(r any) {
-	if c, ok := r.(interface{ Close() }); ok {
+	switch c := r.(type) {
+	case interface{ Close() error }:
+		if err := c.Close(); err != nil {
+			klog.ErrorS(err, "Closing the credential resolver")
+		}
+	case interface{ Close() }:
 		c.Close()
 	}
 }
