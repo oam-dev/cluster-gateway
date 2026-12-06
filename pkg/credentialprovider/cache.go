@@ -19,6 +19,7 @@ const (
 )
 
 type entry struct {
+	provider  string
 	access    Access
 	expiry    time.Time // zero: the provider gave none
 	refreshAt time.Time
@@ -28,12 +29,12 @@ type entry struct {
 	lastError *Error        // the last failed refresh
 }
 
-func newEntry(a Access, expiry, now time.Time) entry {
+func newEntry(provider string, a Access, expiry, now time.Time) entry {
 	life := defaultCredentialLife
 	if !expiry.IsZero() {
 		life = expiry.Sub(now)
 	}
-	return entry{access: a, expiry: expiry, refreshAt: now.Add(life * 8 / 10), lastUsed: now}
+	return entry{provider: provider, access: a, expiry: expiry, refreshAt: now.Add(life * 8 / 10), lastUsed: now}
 }
 
 // servable reports whether a stale entry may still be served: until staleMargin before its expiry, or always without one.
@@ -96,4 +97,15 @@ func (c *cache) drop(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.entries, key)
+}
+
+// dropProvider removes every entry of the provider.
+func (c *cache) dropProvider(provider string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, e := range c.entries {
+		if e.provider == provider {
+			delete(c.entries, k)
+		}
+	}
 }

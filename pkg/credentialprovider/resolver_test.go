@@ -150,6 +150,47 @@ var _ = Describe("Resolver", func() {
 		expectCalls(0, 0)
 	})
 
+	DescribeTable("stops serving a cached entry at once, without a provider call",
+		func(change func(), reason Reason, dropped bool) {
+			mustResolve(request())
+
+			change()
+
+			resolveError(request(), reason)
+			expectCalls(1, 1)
+			_, cached := resolver.Endpoint(request())
+			Expect(cached).To(Equal(!dropped), "the entry is still cached")
+		},
+		Entry("when the gate is turned off", func() { enabled.Store(false) }, ReasonFeatureDisabled, true),
+		Entry("when the registration is deleted", func() {
+			Expect(client.CoreV1().Secrets("vela-system").Delete(context.Background(), sdkreg.SecretName(testProviderName), metav1.DeleteOptions{})).To(Succeed())
+		}, ReasonProviderNotRegistered, true),
+		Entry("when the registration cannot be listed", func() {
+			client.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("the informer is not synced")
+			})
+		}, ReasonProviderUnavailable, true),
+		Entry("when the schema no longer admits the config", func() {
+			secrets := client.CoreV1().Secrets("vela-system")
+			s, err := secrets.Get(context.Background(), sdkreg.SecretName(testProviderName), metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			s.ResourceVersion = "2"
+			s.Data[sdkreg.KeySchema] = []byte(`{"type":"object","required":["clusterName","region"],"properties":{"clusterName":{"type":"string"},"region":{"type":"string"}}}`)
+			_, err = secrets.Update(context.Background(), s, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+		}, ReasonConfigInvalid, false),
+	)
+
+	It("calls the provider again once the gate is back on", func() {
+		mustResolve(request())
+		enabled.Store(false)
+		resolveError(request(), ReasonFeatureDisabled)
+
+		enabled.Store(true)
+		mustResolve(request())
+		expectCalls(2, 2)
+	})
+
 	DescribeTable("refuses a config without a provider call",
 		func(config string) {
 			resolveError(requestFor(config), ReasonConfigInvalid)

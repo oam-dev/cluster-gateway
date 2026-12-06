@@ -64,13 +64,16 @@ func New(o Options) *Resolver {
 }
 
 // Resolve checks the gate, the registration and the config on every call, then serves the cache or calls
-// the provider. The error is always *Error.
+// the provider. The error is always *Error. With the gate off or no usable registration, the provider's
+// cached entries are dropped.
 func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 	if !r.enabled() {
+		r.cache.dropProvider(req.Provider)
 		return nil, &Error{Reason: ReasonFeatureDisabled, Provider: req.Provider, Message: "the feature gate ClusterCredentialProviders is off"}
 	}
 	reg, err := r.registry.lookup(ctx, req.Provider)
 	if err != nil {
+		r.cache.dropProvider(req.Provider)
 		return nil, err
 	}
 	config, err := schema.Canonicalize(req.Config)
@@ -159,7 +162,7 @@ func (r *Resolver) load(ctx context.Context, reg *registration, req Request, con
 	if cred.GetExpiration() != nil {
 		expiry = cred.GetExpiration().AsTime()
 	}
-	r.cache.put(key, newEntry(a, expiry, now))
+	r.cache.put(key, newEntry(req.Provider, a, expiry, now))
 	return a, nil
 }
 
