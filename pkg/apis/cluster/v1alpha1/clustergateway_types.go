@@ -82,6 +82,10 @@ const (
 	// accessing the cluster. The generated credential can be either a service
 	// account token or X509 certificate and key.
 	CredentialTypeDynamic CredentialType = "Dynamic"
+	// CredentialTypeProvider means that a registered credential provider
+	// returns the endpoint, the CA and a short-lived credential of the
+	// cluster on each proxied request. They are never stored.
+	CredentialTypeProvider CredentialType = "Provider"
 )
 
 type ClusterEndpointType string

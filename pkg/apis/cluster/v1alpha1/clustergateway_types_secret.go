@@ -14,6 +14,7 @@ import (
 
 	"github.com/oam-dev/cluster-gateway/pkg/common"
 	"github.com/oam-dev/cluster-gateway/pkg/config"
+	"github.com/oam-dev/cluster-gateway/pkg/credentialprovider"
 	"github.com/oam-dev/cluster-gateway/pkg/featuregates"
 	"github.com/oam-dev/cluster-gateway/pkg/options"
 	"github.com/oam-dev/cluster-gateway/pkg/util/exec"
@@ -26,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/endpoints/request"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
@@ -89,12 +91,12 @@ func (in *ClusterGateway) get(ctx context.Context, name string, withCredential b
 		}
 		managedCluster, err := singleton.GetClusterControl().Get(ctx, name)
 		if err != nil {
-			return convertFromSecret(clusterSecret, withCredential)
+			return convertFromSecret(ctx, clusterSecret, withCredential)
 		}
-		return convertFromManagedClusterAndSecret(managedCluster, clusterSecret, withCredential)
+		return convertFromManagedClusterAndSecret(ctx, managedCluster, clusterSecret, withCredential)
 	}
 
-	return convertFromSecret(clusterSecret, withCredential)
+	return convertFromSecret(ctx, clusterSecret, withCredential)
 }
 
 func (in *ClusterGateway) List(ctx context.Context, opt *internalversion.ListOptions) (runtime.Object, error) {
@@ -122,14 +124,14 @@ func (in *ClusterGateway) List(ctx context.Context, opt *internalversion.ListOpt
 
 		for _, secret := range clusterSecrets {
 			if cluster, ok := clustersByName[secret.Name]; ok {
-				gw, err := convertFromManagedClusterAndSecret(cluster, secret, false)
+				gw, err := convertFromManagedClusterAndSecret(ctx, cluster, secret, false)
 				if err != nil {
 					klog.Warningf("skipping %v: failed converting clustergateway resource", secret.Name)
 					continue
 				}
 				list.Items = append(list.Items, *gw)
 			} else {
-				gw, err := convertFromSecret(secret, false)
+				gw, err := convertFromSecret(ctx, secret, false)
 				if err != nil {
 					klog.Warningf("skipping %v: failed converting clustergateway resource", secret.Name)
 					continue
@@ -141,7 +143,7 @@ func (in *ClusterGateway) List(ctx context.Context, opt *internalversion.ListOpt
 	}
 
 	for _, secret := range clusterSecrets {
-		gw, err := convertFromSecret(secret, false)
+		gw, err := convertFromSecret(ctx, secret, false)
 		if err != nil {
 			klog.Errorf("failed converting secret to gateway: %v", err)
 			continue
@@ -165,20 +167,20 @@ func (in *ClusterGateway) ConvertToTable(ctx context.Context, object runtime.Obj
 // convertFromSecret builds a ClusterGateway from its backing secret. With
 // withCredential false the result carries the credential type only, which is
 // the form that is safe to serve to API clients.
-func convertFromSecret(clusterSecret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
+func convertFromSecret(ctx context.Context, clusterSecret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
 	caData, endpoint, err := getEndpointFromSecret(clusterSecret)
 	if err != nil {
 		return nil, err
 	}
-	return convert(caData, endpoint, caData == nil, clusterSecret, withCredential)
+	return convert(ctx, caData, endpoint, caData == nil, clusterSecret, withCredential)
 }
 
-func convertFromManagedClusterAndSecret(managedCluster *clusterv1.ManagedCluster, clusterSecret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
+func convertFromManagedClusterAndSecret(ctx context.Context, managedCluster *clusterv1.ManagedCluster, clusterSecret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
 	caData, endpoint, err := getEndpointFromManagedCluster(managedCluster)
 	if err != nil {
 		return nil, err
 	}
-	return convert(caData, endpoint, false, clusterSecret, withCredential)
+	return convert(ctx, caData, endpoint, false, clusterSecret, withCredential)
 }
 
 func getEndpointFromManagedCluster(managedCluster *clusterv1.ManagedCluster) ([]byte, string, error) {
@@ -205,7 +207,10 @@ func getEndpointFromSecret(secret *v1.Secret) ([]byte, string, error) {
 	return caData, endpointStr, nil
 }
 
-func convert(caData []byte, apiServerEndpoint string, insecure bool, secret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
+func convert(ctx context.Context, caData []byte, apiServerEndpoint string, insecure bool, secret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
+	if CredentialType(secret.Labels[common.LabelKeyClusterCredentialType]) == CredentialTypeProvider {
+		return convertProvider(ctx, secret, withCredential)
+	}
 	c := &ClusterGateway{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              secret.Name,
@@ -270,7 +275,56 @@ func convert(caData []byte, apiServerEndpoint string, insecure bool, secret *v1.
 		return nil, err
 	}
 	c.Spec.Access.Credential = credential
+	return withStatus(c, secret)
+}
 
+// convertProvider builds a ClusterGateway for a Provider cluster. The endpoint, CA and credential come from the
+// credential provider, never from the Secret or a ManagedCluster, and the endpoint is never insecure. With
+// withCredential false no provider is called: the endpoint is shown only when the resolver already holds it.
+func convertProvider(ctx context.Context, secret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
+	req := credentialprovider.Request{Cluster: secret.Name, Provider: string(secret.Data["provider"]), Config: secret.Data["provider-config"]}
+	if ClusterEndpointType(secret.Labels[common.LabelKeyClusterEndpointType]) == ClusterEndpointTypeClusterProxy {
+		return nil, &credentialprovider.Error{Reason: credentialprovider.ReasonConfigInvalid, Provider: req.Provider,
+			Message: "cluster " + secret.Name + ": the endpoint type ClusterProxy is not supported with the credential type Provider"}
+	}
+	resolver := singleton.GetCredentialResolver()
+	endpoint := &ClusterEndpointConst{}
+	credential := &ClusterAccessCredential{Type: CredentialTypeProvider}
+	switch {
+	case !withCredential:
+		if resolver != nil {
+			endpoint.Address, _ = resolver.Endpoint(req)
+		}
+	case req.Provider == "":
+		return nil, &credentialprovider.Error{Reason: credentialprovider.ReasonConfigInvalid, Message: "cluster " + secret.Name + ": missing secret data key: provider"}
+	case resolver == nil:
+		return nil, &credentialprovider.Error{Reason: credentialprovider.ReasonProviderUnavailable, Provider: req.Provider, Message: "the credential resolver is not initialized"}
+	default:
+		if u, ok := request.UserFrom(ctx); ok {
+			req.TriggeredBy = u.GetName()
+		}
+		access, err := resolver.Resolve(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		endpoint.Address, endpoint.CABundle = access.Endpoint, access.CA
+		credential.ServiceAccountToken = access.Token
+		if len(access.ClientCertificate) > 0 {
+			credential.X509 = &X509{Certificate: access.ClientCertificate, PrivateKey: access.ClientKey}
+		}
+	}
+	c := &ClusterGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: secret.Name, CreationTimestamp: secret.CreationTimestamp},
+		Spec: ClusterGatewaySpec{Access: ClusterAccess{
+			Endpoint:   &ClusterEndpoint{Type: ClusterEndpointTypeConst, Const: endpoint},
+			Credential: credential,
+		}},
+	}
+	return withStatus(c, secret)
+}
+
+// withStatus adds the health status and the proxy configuration the Secret's annotations hold.
+func withStatus(c *ClusterGateway, secret *v1.Secret) (*ClusterGateway, error) {
 	if utilfeature.DefaultMutableFeatureGate.Enabled(featuregates.HealthinessCheck) {
 		if healthyRaw, ok := secret.Annotations[AnnotationKeyClusterGatewayStatusHealthy]; ok {
 			healthy, err := strconv.ParseBool(healthyRaw)

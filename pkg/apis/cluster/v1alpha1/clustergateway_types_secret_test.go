@@ -377,7 +377,7 @@ func TestConvertSecretToGateway(t *testing.T) {
 			if len(c.featureGate) > 0 {
 				k8stesting.SetFeatureGateDuringTest(t, feature.DefaultMutableFeatureGate, c.featureGate, true)
 			}
-			gw, err := convertFromSecret(c.inputSecret, true)
+			gw, err := convertFromSecret(context.TODO(), c.inputSecret, true)
 			if c.expectedFailure {
 				assert.True(t, err != nil)
 				return
@@ -499,7 +499,7 @@ func TestConvertSecretAndClusterToGateway(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			gw, err := convertFromManagedClusterAndSecret(c.inputCluster, c.inputSecret, true)
+			gw, err := convertFromManagedClusterAndSecret(context.TODO(), c.inputCluster, c.inputSecret, true)
 			if c.expectedFailure {
 				assert.True(t, err != nil)
 				return
@@ -529,7 +529,7 @@ func TestGetClusterGateway(t *testing.T) {
 	}
 	fakeKubeClient := fake.NewSimpleClientset(input)
 	singleton.SetSecretControl(cert.NewDirectApiSecretControl(testNamespace, fakeKubeClient))
-	expected, err := convertFromSecret(input, false)
+	expected, err := convertFromSecret(context.TODO(), input, false)
 	storage := &ClusterGateway{}
 	gwRaw, err := storage.Get(context.TODO(), testName, &metav1.GetOptions{})
 	assert.NoError(t, err)
@@ -561,7 +561,7 @@ func TestListClusterGateway(t *testing.T) {
 	gws, err := storage.List(context.TODO(), &internalversion.ListOptions{})
 	require.Equal(t, 1, len(gws.(*ClusterGatewayList).Items))
 	assert.NoError(t, err)
-	expected, err := convertFromSecret(input, false)
+	expected, err := convertFromSecret(context.TODO(), input, false)
 	assert.NoError(t, err)
 	gw := gws.(*ClusterGatewayList).Items[0]
 	assert.Equal(t, expected, &gw)

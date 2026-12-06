@@ -18,7 +18,6 @@ package v1alpha1_test
 
 import (
 	"context"
-	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -42,39 +41,35 @@ import (
 	"github.com/oam-dev/cluster-gateway/pkg/util/singleton"
 )
 
-func TestVirtualCluster(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "VirtualCluster API Test")
-}
-
 var testEnv *envtest.Environment
 var cli ctrlClient.Client
 
-var _ = BeforeSuite(func() {
-	logf.SetLogger(zap.New(zap.UseDevMode(true), zap.WriteTo(GinkgoWriter)))
-	By("Bootstrapping Test Environment")
+// The envtest control plane is scoped to these specs, so the rest of the package's suite runs without it.
+var _ = Describe("Test Cluster API", Ordered, func() {
 
-	testEnv = &envtest.Environment{
-		ControlPlaneStartTimeout: time.Minute,
-		ControlPlaneStopTimeout:  time.Minute,
-		Scheme:                   scheme.Scheme,
-		UseExistingCluster:       pointer.Bool(false),
-		CRDDirectoryPaths:        []string{"../../../../hack/crd/registration"},
-	}
-	cfg, err := testEnv.Start()
-	Ω(err).To(Succeed())
+	BeforeAll(func() {
+		logf.SetLogger(zap.New(zap.UseDevMode(true), zap.WriteTo(GinkgoWriter)))
+		By("Bootstrapping Test Environment")
 
-	cli, err = ctrlClient.New(cfg, ctrlClient.Options{Scheme: scheme.Scheme})
-	Ω(err).To(Succeed())
-	singleton.SetCtrlClient(cli)
-})
+		testEnv = &envtest.Environment{
+			ControlPlaneStartTimeout: time.Minute,
+			ControlPlaneStopTimeout:  time.Minute,
+			Scheme:                   scheme.Scheme,
+			UseExistingCluster:       pointer.Bool(false),
+			CRDDirectoryPaths:        []string{"../../../../hack/crd/registration"},
+		}
+		cfg, err := testEnv.Start()
+		Ω(err).To(Succeed())
 
-var _ = AfterSuite(func() {
-	By("Tearing Down the Test Environment")
-	Ω(testEnv.Stop()).To(Succeed())
-})
+		cli, err = ctrlClient.New(cfg, ctrlClient.Options{Scheme: scheme.Scheme})
+		Ω(err).To(Succeed())
+		singleton.SetCtrlClient(cli)
+	})
 
-var _ = Describe("Test Cluster API", func() {
+	AfterAll(func() {
+		By("Tearing Down the Test Environment")
+		Ω(testEnv.Stop()).To(Succeed())
+	})
 
 	It("Test Cluster API", func() {
 		c := &v1alpha1.VirtualCluster{}

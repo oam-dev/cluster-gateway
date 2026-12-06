@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/apiserver-network-proxy/pkg/util"
 
 	"github.com/oam-dev/cluster-gateway/pkg/config"
+	"github.com/oam-dev/cluster-gateway/pkg/credentialprovider"
 )
 
 var DialerGetter = func(ctx context.Context) (k8snet.DialFunc, error) {
@@ -111,6 +112,17 @@ func NewConfigFromCluster(ctx context.Context, c *ClusterGateway) (*restclient.C
 	case CredentialTypeX509Certificate:
 		cfg.CertData = c.Spec.Access.Credential.X509.Certificate
 		cfg.KeyData = c.Spec.Access.Credential.X509.PrivateKey
+
+	case CredentialTypeProvider:
+		if len(cfg.CAData) == 0 {
+			return nil, errors.Errorf("cluster %s: the credential type Provider requires a CA", c.Name)
+		}
+		cfg.Insecure = false
+		cfg.BearerToken = c.Spec.Access.Credential.ServiceAccountToken
+		if x := c.Spec.Access.Credential.X509; x != nil {
+			cfg.CertData, cfg.KeyData = x.Certificate, x.PrivateKey
+		}
+		cfg.Dial = credentialprovider.DialContext
 	}
 	return cfg, nil
 }
