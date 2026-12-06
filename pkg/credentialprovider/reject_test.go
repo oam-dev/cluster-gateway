@@ -129,6 +129,26 @@ var _ = Describe("Resolver.CertificateRejected", func() {
 		Expect(f.mustResolve(req)).To(Equal(first))
 	})
 
+	It("returns ProviderUnavailable, not CAMismatch, inside the minute after a failed describe", func() {
+		used := f.mustResolve(req).CA
+		f.prov.set(func() { f.prov.describeErr = status.Error(codes.Unavailable, "cloud throttled") })
+		Expect(rejected(used).Reason).To(Equal(ReasonProviderUnavailable))
+
+		f.clk.Step(10 * time.Second)
+		e := rejected(used)
+
+		Expect(e.Reason).To(Equal(ReasonProviderUnavailable))
+		Expect(e.Message).To(ContainSubstring("DescribeCluster"))
+		Expect(f.describeCalls()).To(Equal(2))
+
+		f.prov.set(func() { f.prov.describeErr = nil })
+		f.clk.Step(time.Minute)
+		Expect(rejected(used).Reason).To(Equal(ReasonCAMismatch))
+		f.clk.Step(10 * time.Second)
+		Expect(rejected(used).Reason).To(Equal(ReasonCAMismatch))
+		Expect(f.describeCalls()).To(Equal(3))
+	})
+
 	It("returns ProviderUnavailable without a provider call when nothing is held for the cluster", func() {
 		e := rejected(nil)
 

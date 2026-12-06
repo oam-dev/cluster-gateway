@@ -171,7 +171,7 @@ func (r *Resolver) redescribe(ctx context.Context, reg *registration, req Reques
 // Resolve returned for the failed request. When the bundle held now differs, the error is ProviderUnavailable with
 // a retry hint of one second and no provider is called. Otherwise it describes the cluster again, asking the cloud,
 // at most once a minute per cluster. The error is ProviderUnavailable with a retry hint of one second when the
-// endpoint or the bundle changed, ProviderUnavailable when nothing is held or the describe failed, CAMismatch
+// endpoint or the bundle changed, ProviderUnavailable when nothing is held or the last describe failed, CAMismatch
 // otherwise, or the error Resolve would return now.
 func (r *Resolver) CertificateRejected(ctx context.Context, req Request, usedCA []byte) error {
 	reg, config, err := r.admit(ctx, req)
@@ -187,16 +187,21 @@ func (r *Resolver) CertificateRejected(ctx context.Context, req Request, usedCA 
 		return bundleChanged(req)
 	}
 	v, err := shared(ctx, &r.cache.group, key+"/forced", func(ctx context.Context) (any, error) {
-		now, claimed := r.now(), false
+		now, claimed, failed := r.now(), false, (*Error)(nil)
 		r.cache.update(s, key, func(cur *entry) {
 			if claimed = now.Sub(cur.forcedAt) >= forcedEvery; claimed {
 				cur.forcedAt = now
 			}
+			failed = cur.forcedErr
 		})
-		if !claimed {
+		switch {
+		case !claimed && failed != nil:
+			return nil, failed
+		case !claimed:
 			return false, nil
 		}
 		changed, e := r.redescribe(ctx, reg, req, config, s, key, set, 0)
+		r.cache.update(s, key, func(cur *entry) { cur.forcedErr = e })
 		if e != nil {
 			return nil, e
 		}
