@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/pem"
+	"errors"
 	"slices"
 	"time"
 
@@ -14,8 +15,10 @@ import (
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/schema"
 )
 
-// maxIssues bounds the cloud issues kept per cluster.
-const maxIssues = 20
+const (
+	maxIssues   = 20          // the cloud issues kept per cluster
+	forcedEvery = time.Minute // at most one describe per cluster after a rejected certificate
+)
 
 // Description is what is held for a cluster from its last DescribeCluster answers.
 type Description struct {
@@ -150,6 +153,51 @@ func (r *Resolver) redescribe(ctx context.Context, reg *registration, req Reques
 		changed = endpoint != cur.access.Endpoint || !bytes.Equal(ca, cur.access.CA)
 	})
 	return changed, nil
+}
+
+// CertificateRejected is called after the cluster's certificate failed verification against the bundle Resolve
+// returned. It describes the cluster again, asking the cloud, at most once a minute per cluster. The error is
+// ProviderUnavailable with a retry hint of one second when the endpoint or the bundle changed, ProviderUnavailable
+// when nothing is held or the describe failed, CAMismatch otherwise, or the error Resolve would return now.
+func (r *Resolver) CertificateRejected(ctx context.Context, req Request) error {
+	reg, config, err := r.admit(ctx, req)
+	if err != nil {
+		return err
+	}
+	s, key, set := slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config), r.settings(req)
+	if _, ok := r.cache.peek(s, key); !ok {
+		return &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider, Message: "nothing is held for cluster " + req.Cluster}
+	}
+	v, err := shared(ctx, &r.cache.group, key+"/forced", func(ctx context.Context) (any, error) {
+		now, claimed := r.now(), false
+		r.cache.update(s, key, func(cur *entry) {
+			if claimed = now.Sub(cur.forcedAt) >= forcedEvery; claimed {
+				cur.forcedAt = now
+			}
+		})
+		if !claimed {
+			return false, nil
+		}
+		changed, e := r.redescribe(ctx, reg, req, config, s, key, set, 0)
+		if e != nil {
+			return nil, e
+		}
+		return changed, nil
+	})
+	var e *Error
+	switch {
+	case errors.As(err, &e):
+		return &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider,
+			Message: "describe cluster " + req.Cluster + " after its certificate was rejected: " + e.Message}
+	case err != nil:
+		return &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider, Message: "the request ended before the provider answered: " + err.Error()}
+	case v.(bool):
+		return &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider, RetryAfterSeconds: 1,
+			Message: "the endpoint or the CA bundle of cluster " + req.Cluster + " changed; retry the request"}
+	}
+	d, _ := r.Describe(req)
+	return &Error{Reason: ReasonCAMismatch, Provider: req.Provider,
+		Message: "the certificate of cluster " + req.Cluster + " at " + d.Endpoint + " does not verify against the CA bundle the provider returns"}
 }
 
 // Describe returns what is held for a cluster, without calling a provider.

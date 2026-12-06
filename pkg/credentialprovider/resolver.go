@@ -82,25 +82,12 @@ func New(o Options) *Resolver {
 // the provider is released; while the registrations cannot be listed, a cached entry is served as long as a
 // stale one would be.
 func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
-	if !r.enabled() {
-		r.release(req.Provider)
-		return nil, &Error{Reason: ReasonFeatureDisabled, Provider: req.Provider, Message: "the feature gate ClusterCredentialProviders is off"}
+	reg, config, err := r.admit(ctx, req)
+	if e := (*Error)(nil); errors.As(err, &e) && e.Reason == ReasonProviderUnavailable {
+		return r.servable(req, err)
 	}
-	reg, err := r.registry.lookup(ctx, req.Provider)
 	if err != nil {
-		if e := (*Error)(nil); errors.As(err, &e) && e.Reason == ReasonProviderUnavailable {
-			return r.servable(req, err)
-		}
-		r.release(req.Provider)
 		return nil, err
-	}
-	config, err := schema.Canonicalize(req.Config)
-	if err != nil {
-		return nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "provider-config of cluster " + req.Cluster + " is not JSON"}
-	}
-	if err := reg.validator.Validate(config); err != nil {
-		return nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider,
-			Message: "provider-config of cluster " + req.Cluster + " " + fieldErrors(err)}
 	}
 
 	s, key, set := slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config), r.settings(req)
@@ -128,6 +115,31 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 		return nil, &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider, Message: "the request ended before the provider answered: " + err.Error()}
 	}
 	return v.(Access).clone(), nil
+}
+
+// admit checks the gate, the registration and the config, and returns the registration and the canonical config.
+// With the gate off or no usable registration, everything held for the provider is released.
+func (r *Resolver) admit(ctx context.Context, req Request) (*registration, []byte, error) {
+	if !r.enabled() {
+		r.release(req.Provider)
+		return nil, nil, &Error{Reason: ReasonFeatureDisabled, Provider: req.Provider, Message: "the feature gate ClusterCredentialProviders is off"}
+	}
+	reg, err := r.registry.lookup(ctx, req.Provider)
+	if err != nil {
+		if e := (*Error)(nil); !errors.As(err, &e) || e.Reason != ReasonProviderUnavailable {
+			r.release(req.Provider)
+		}
+		return nil, nil, err
+	}
+	config, err := schema.Canonicalize(req.Config)
+	if err != nil {
+		return nil, nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "provider-config of cluster " + req.Cluster + " is not JSON"}
+	}
+	if err := reg.validator.Validate(config); err != nil {
+		return nil, nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider,
+			Message: "provider-config of cluster " + req.Cluster + " " + fieldErrors(err)}
+	}
+	return reg, config, nil
 }
 
 // servable returns the cached access for req while it may be served stale, and err otherwise.

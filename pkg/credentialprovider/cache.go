@@ -36,6 +36,7 @@ type entry struct {
 	backoff    time.Duration // the last wait; zero after a success
 	lastError  *Error        // the last failed refresh
 	desc       description
+	forcedAt   time.Time // the last describe after a rejected certificate
 }
 
 // credential is what GetCredential returned. A zero expiry means the provider gave none.
