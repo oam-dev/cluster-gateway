@@ -5,7 +5,6 @@ package providerwiring
 import (
 	"context"
 	"errors"
-	"io"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,7 +29,7 @@ func Register(ctx server.PostStartHookContext) error {
 	return nil
 }
 
-func install(ctx context.Context, identity credentialprovider.Identity) {
+func install(ctx context.Context, identity credentialprovider.Identity) v1alpha1.ProviderResolver {
 	r := credentialprovider.New(credentialprovider.Options{
 		Enabled: func() bool {
 			return utilfeature.DefaultMutableFeatureGate.Enabled(featuregates.ClusterCredentialProviders)
@@ -42,8 +41,11 @@ func install(ctx context.Context, identity credentialprovider.Identity) {
 	v1alpha1.SetProviderResolver(resolver{r})
 	go func() {
 		<-ctx.Done()
-		closeResolver(r)
+		if err := r.Close(); err != nil {
+			klog.ErrorS(err, "Closing the credential resolver")
+		}
 	}()
+	return resolver{r}
 }
 
 // resolver adapts the credential resolver to v1alpha1.ProviderResolver.
@@ -74,17 +76,6 @@ func (a resolver) Endpoint(req v1alpha1.ProviderRequest) string {
 
 func toRequest(req v1alpha1.ProviderRequest) credentialprovider.Request {
 	return credentialprovider.Request{Cluster: req.Cluster, Provider: req.Provider, Config: req.Config, TriggeredBy: req.TriggeredBy}
-}
-
-// closeResolver closes the resolver's provider connections.
-// shortcut: Resolver.Close() error is added in a parallel change; until both are merged this asserts io.Closer.
-// Once merged, call r.Close() directly.
-func closeResolver(r any) {
-	if c, ok := r.(io.Closer); ok {
-		if err := c.Close(); err != nil {
-			klog.ErrorS(err, "Closing the credential resolver")
-		}
-	}
 }
 
 // listRegistrations lists the provider's registration Secrets in the secret namespace, through the Secret

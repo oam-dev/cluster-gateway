@@ -73,8 +73,45 @@ type fakeProvider struct {
 
 	mu        sync.Mutex
 	err       error
+	cred      *cpapi.Credential // replaces the token answer when set
 	describes int
 	requests  []*cpapi.CredentialRequest
+	closed    int // connections the server closed
+}
+
+// trackingListener counts, in its provider, the accepted connections that were closed.
+type trackingListener struct {
+	net.Listener
+	p *fakeProvider
+}
+
+func (l trackingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &trackedConn{Conn: c, p: l.p}, nil
+}
+
+type trackedConn struct {
+	net.Conn
+	p    *fakeProvider
+	once sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() {
+		c.p.mu.Lock()
+		c.p.closed++
+		c.p.mu.Unlock()
+	})
+	return c.Conn.Close()
+}
+
+func (p *fakeProvider) closedConns() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
 }
 
 func startFakeProvider() *fakeProvider {
@@ -84,7 +121,7 @@ func startFakeProvider() *fakeProvider {
 	p := &fakeProvider{ca: ca, addr: lis.Addr().String()}
 	s := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{serving}, MinVersion: tls.VersionTLS12})))
 	cpapi.RegisterCredentialProviderServer(s, p)
-	go func() { _ = s.Serve(lis) }()
+	go func() { _ = s.Serve(trackingListener{Listener: lis, p: p}) }()
 	DeferCleanup(s.Stop)
 	return p
 }
@@ -123,6 +160,9 @@ func (p *fakeProvider) GetCredential(_ context.Context, r *cpapi.CredentialReque
 	p.requests = append(p.requests, r)
 	if p.err != nil {
 		return nil, p.err
+	}
+	if p.cred != nil {
+		return p.cred, nil
 	}
 	return &cpapi.Credential{Value: &cpapi.Credential_Token{Token: providerToken}}, nil
 }
@@ -192,6 +232,8 @@ var _ = Describe("install", func() {
 	var (
 		provider *fakeProvider
 		caller   context.Context
+		stop     context.CancelFunc
+		adapter  v1alpha1.ProviderResolver
 	)
 
 	connect := func() error {
@@ -226,9 +268,10 @@ var _ = Describe("install", func() {
 		loopback.SetAuthorizer(specAuthorizer{})
 		caller = request.WithUser(context.Background(), &user.DefaultInfo{Name: "alice"})
 
-		ctx, cancel := context.WithCancel(context.Background())
-		DeferCleanup(cancel)
-		install(ctx, func() (string, string, error) { return namespace, "cluster-gateway", nil })
+		var ctx context.Context
+		ctx, stop = context.WithCancel(context.Background())
+		DeferCleanup(stop)
+		adapter = install(ctx, func() (string, string, error) { return namespace, "cluster-gateway", nil })
 	})
 
 	It("resolves a Provider cluster through the registration it lists, with the caller as triggered_by", func() {
@@ -257,6 +300,29 @@ var _ = Describe("install", func() {
 		Expect(provider.calls()).To(BeZero())
 	})
 
+	It("closes the provider connection when its context ends", func() {
+		Expect(connect()).To(Succeed())
+		Expect(provider.closedConns()).To(BeZero())
+
+		stop()
+
+		Eventually(provider.closedConns).Should(Equal(1))
+	})
+
+	It("passes a client certificate and key through to the API types", func() {
+		provider.mu.Lock()
+		provider.cred = &cpapi.Credential{Value: &cpapi.Credential_ClientCertificate{ClientCertificate: &cpapi.ClientCertificate{
+			CertPem: []byte("cert-pem"), KeyPem: []byte("key-pem")}}}
+		provider.mu.Unlock()
+
+		access, err := adapter.Resolve(caller, v1alpha1.ProviderRequest{Cluster: clusterName, Provider: providerName, Config: []byte(`{"clusterName":"spoke-b"}`)})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(access.Token).To(BeEmpty())
+		Expect(access.ClientCertificate).To(Equal([]byte("cert-pem")))
+		Expect(access.ClientKey).To(Equal([]byte("key-pem")))
+	})
+
 	DescribeTable("returns the resolver's error as an API status with its code, reason and retry hint",
 		func(setup func(), code int32, reason string, retryAfter int32) {
 			setup()
@@ -272,21 +338,4 @@ var _ = Describe("install", func() {
 		Entry("provider refuses", func() { provider.fail(status.Error(codes.PermissionDenied, "role refuses")) }, int32(403), "AccessDenied", int32(0)),
 		Entry("provider down", func() { provider.fail(status.Error(codes.Unavailable, "cloud down")) }, int32(503), "ProviderUnavailable", int32(5)),
 	)
-})
-
-type closer struct{ closed bool }
-
-func (c *closer) Close() error {
-	c.closed = true
-	return nil
-}
-
-var _ = Describe("closeResolver", func() {
-	It("closes a resolver that is an io.Closer", func() {
-		c := &closer{}
-
-		closeResolver(c)
-
-		Expect(c.closed).To(BeTrue())
-	})
 })
