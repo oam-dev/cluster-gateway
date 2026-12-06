@@ -1,6 +1,7 @@
 package credentialprovider
 
 import (
+	"context"
 	"encoding/base64"
 	"slices"
 	"strings"
@@ -124,6 +125,96 @@ var _ = Describe("Resolver describe schedule", func() {
 		f.clk.Step(interval - time.Millisecond)
 		resolveAndSettle()
 		Expect(f.describeCalls()).To(Equal(6))
+	})
+
+	It("starts the describe backoff from its first step again after a successful describe", func() {
+		f.mustResolve(req)
+		f.prov.set(func() { f.prov.describeErr = status.Error(codes.Unavailable, "cloud throttled") })
+		f.clk.Step(interval)
+		resolveAndSettle()
+		f.clk.Step(5 * time.Second)
+		resolveAndSettle()
+		f.prov.set(func() { f.prov.describeErr = nil })
+		f.clk.Step(10 * time.Second)
+		resolveAndSettle()
+		Expect(f.describeCalls()).To(Equal(4))
+
+		f.prov.set(func() { f.prov.describeErr = status.Error(codes.Unavailable, "cloud throttled") })
+		f.clk.Step(interval)
+		resolveAndSettle()
+		f.clk.Step(5 * time.Second)
+		resolveAndSettle()
+
+		Expect(f.describeCalls()).To(Equal(6))
+	})
+
+	It("does not describe again when a describe that ended just before already described the cluster", func() {
+		f.mustResolve(req)
+		f.clk.Step(interval)
+		resolveAndSettle()
+		Expect(f.describeCalls()).To(Equal(2))
+
+		// A request that found the describe due before that one ended.
+		reg, config, err := f.resolver.admit(context.Background(), req)
+		Expect(err).NotTo(HaveOccurred())
+		f.resolver.describeLater(context.Background(), reg, req, config, slot{testProviderName, "spoke"},
+			cacheKey(testProviderName, "spoke", config), f.resolver.settings(req))
+		settle()
+
+		Expect(f.describeCalls()).To(Equal(2))
+	})
+
+	Context("while the cluster moves", func() {
+		key := func() string { return cacheKey(testProviderName, "spoke", []byte(`{"clusterName":"spoke"}`)) }
+		moveNow := func(used []byte) {
+			GinkgoHelper()
+			f.prov.set(func() {
+				f.prov.describeHold, f.prov.hold = nil, nil
+				f.prov.description = &v1alpha1.ClusterDescription{Endpoint: "https://moved.fake.invalid", CaPem: f.spokeCA}
+			})
+			Expect(f.resolver.CertificateRejected(context.Background(), req, used)).To(MatchError(ContainSubstring("retry the request")))
+		}
+
+		It("does not apply a describe that started before another describe moved the cluster", func() {
+			used := f.mustResolve(req).CA
+			hold, entered := make(chan struct{}), make(chan struct{}, 1)
+			f.prov.set(func() { f.prov.describeHold, f.prov.describeEntered = hold, entered })
+			f.clk.Step(interval)
+			f.mustResolve(req)
+			Eventually(entered).Should(Receive())
+
+			moveNow(used)
+			moved, _ := f.resolver.cache.peek(slot{testProviderName, "spoke"}, key())
+			close(hold)
+			settle()
+
+			a := f.mustResolve(req)
+			Expect(a.Endpoint).To(Equal("https://moved.fake.invalid"))
+			Expect(a.Token).To(Equal(moved.access.Token))
+		})
+
+		It("does not apply a credential refresh for the endpoint the cluster moved from", func() {
+			used := f.mustResolve(req).CA
+			hold, entered := make(chan struct{}), make(chan struct{}, 1)
+			f.prov.set(func() { f.prov.hold, f.prov.entered = hold, entered })
+			f.clk.Step(14 * time.Minute * 8 / 10)
+			refreshed := make(chan *Access, 1)
+			go func() {
+				defer GinkgoRecover()
+				refreshed <- f.mustResolve(req)
+			}()
+			Eventually(entered).Should(Receive())
+
+			moveNow(used)
+			moved, _ := f.resolver.cache.peek(slot{testProviderName, "spoke"}, key())
+			close(hold)
+			Eventually(refreshed).Should(Receive())
+			settle()
+
+			a := f.mustResolve(req)
+			Expect(a.Endpoint).To(Equal("https://moved.fake.invalid"))
+			Expect(a.Token).To(Equal(moved.access.Token))
+		})
 	})
 
 	DescribeTable("treats a refused answer as a failed describe and keeps the description",
