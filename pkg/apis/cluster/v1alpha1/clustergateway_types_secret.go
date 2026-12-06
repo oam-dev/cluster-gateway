@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apiserver/pkg/endpoints/request"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
@@ -287,20 +288,24 @@ func convertProvider(ctx context.Context, secret *v1.Secret, withCredential bool
 		Provider: strings.TrimSuffix(string(secret.Data["provider"]), "\n"),
 		Config:   bytes.TrimSuffix(secret.Data["provider-config"], []byte("\n")),
 	}
+	// The name becomes part of a label selector and of the registration Secret's name.
+	validName := len(validation.IsDNS1123Label(req.Provider)) == 0
 	resolver := getProviderResolver()
 	endpoint := &ClusterEndpointConst{}
 	credential := &ClusterAccessCredential{Type: CredentialTypeProvider}
 	switch {
 	case !withCredential:
-		if resolver != nil {
+		if resolver != nil && validName {
 			endpoint.Address = resolver.Endpoint(req)
 		}
-	case ClusterEndpointType(secret.Labels[common.LabelKeyClusterEndpointType]) == ClusterEndpointTypeClusterProxy:
-		return nil, providerStatus("ConfigInvalid", "cluster "+secret.Name+": the endpoint type ClusterProxy is not supported with the credential type Provider", 0)
 	case req.Provider == "":
-		return nil, providerStatus("ConfigInvalid", "cluster "+secret.Name+": missing secret data key: provider", 0)
+		return nil, providerStatus("ConfigInvalid", "", "cluster "+secret.Name+": missing secret data key: provider", 0)
+	case !validName:
+		return nil, providerStatus("ConfigInvalid", "", fmt.Sprintf("cluster %s: the provider name %q is not a DNS-1123 label", secret.Name, truncateName(req.Provider)), 0)
+	case ClusterEndpointType(secret.Labels[common.LabelKeyClusterEndpointType]) == ClusterEndpointTypeClusterProxy:
+		return nil, providerStatus("ConfigInvalid", req.Provider, "cluster "+secret.Name+": the endpoint type ClusterProxy is not supported with the credential type Provider", 0)
 	case resolver == nil:
-		return nil, providerStatus("ProviderUnavailable", "provider "+req.Provider+": the credential resolver is not initialized", 5)
+		return nil, providerStatus("ProviderUnavailable", req.Provider, "the credential resolver is not initialized", 5)
 	default:
 		if u, ok := request.UserFrom(ctx); ok {
 			req.TriggeredBy = u.GetName()

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -343,6 +344,51 @@ var _ = Describe("Provider credential type", func() {
 
 			Expect(statusOf(connect(providerCluster)).Message).To(Equal("ConfigInvalid: cluster spoke-b: missing secret data key: provider"))
 		})
+
+		DescribeTable("names the provider in the message of the gateway's own errors and keeps the bare text in the cause",
+			func(setup func(), message, cause string) {
+				setup()
+
+				s := statusOf(connect(providerCluster))
+
+				Expect(s.Message).To(Equal(message))
+				Expect(s.Details.Causes[0].Message).To(Equal(cause))
+			},
+			Entry("ClusterProxy endpoint type", func() {
+				useClusterSecret(providerClusterSecret(ClusterEndpointTypeClusterProxy, map[string][]byte{
+					"provider":        []byte(providerName),
+					"provider-config": []byte(providerConfig),
+				}))
+			}, "ConfigInvalid: provider fake: cluster spoke-b: the endpoint type ClusterProxy is not supported with the credential type Provider",
+				"cluster spoke-b: the endpoint type ClusterProxy is not supported with the credential type Provider"),
+			Entry("resolver not set up", func() { SetProviderResolver(nil) },
+				"ProviderUnavailable: provider fake: the credential resolver is not initialized", "the credential resolver is not initialized"),
+		)
+
+		DescribeTable("refuses a provider name that is not a DNS-1123 label, quoting at most 63 characters of it",
+			func(name string) {
+				useClusterSecret(providerClusterSecret(ClusterEndpointTypeConst, map[string][]byte{
+					"provider":        []byte(name),
+					"provider-config": []byte(providerConfig),
+				}))
+
+				s := statusOf(connect(providerCluster))
+
+				Expect(s.Code).To(Equal(int32(503)))
+				Expect(s.Details.Causes[0].Type).To(Equal(metav1.CauseType("ConfigInvalid")))
+				Expect(s.Message).To(ContainSubstring("cluster spoke-b: the provider name"))
+				Expect(s.Message).NotTo(ContainSubstring(strings.Repeat("a", 64)))
+				Expect(resolver.resolved()).To(BeEmpty())
+
+				_, err := storage.Get(caller, providerCluster, &metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(resolver.peeked()).To(BeEmpty())
+			},
+			Entry("a comma that would add a label selector term", "fake,cluster.core.oam.dev/cluster-credential-provider=other"),
+			Entry("upper case", "Fake"),
+			Entry("64 characters", strings.Repeat("a", 64)),
+			Entry("a very long name", strings.Repeat("a", 5000)),
+		)
 
 		It("refuses an unauthorized caller before resolving", func() {
 			config.AuthorizateProxySubpath = true

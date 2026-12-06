@@ -29,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/transport"
 )
 
@@ -128,19 +129,32 @@ func providerTransport(cluster string, tc *transport.Config, tlsConfig *tls.Conf
 	return rt
 }
 
+// truncateName keeps at most the 63 characters a valid provider name can have.
+func truncateName(s string) string {
+	if r := []rune(s); len(r) > validation.DNS1123LabelMaxLength {
+		return string(r[:validation.DNS1123LabelMaxLength]) + "..."
+	}
+	return s
+}
+
 // providerError marks an error of a Provider cluster, which Connect returns to the caller as it is.
 type providerError struct{ err error }
 
 func (e providerError) Error() string { return e.err.Error() }
 
 // providerStatus builds the error the proxy subresource returns for a Provider cluster the gateway refuses
-// before asking its provider, in the shape a ProviderResolver uses.
-func providerStatus(reason, message string, retryAfterSeconds int32) error {
+// before asking its provider, in the shape a ProviderResolver uses: the message names the provider when it is
+// known, the cause holds the bare text.
+func providerStatus(reason, provider, message string, retryAfterSeconds int32) error {
+	full := reason + ": " + message
+	if provider != "" {
+		full = reason + ": provider " + provider + ": " + message
+	}
 	return providerError{&apierrors.StatusError{ErrStatus: metav1.Status{
 		Status:  metav1.StatusFailure,
 		Code:    http.StatusServiceUnavailable,
 		Reason:  metav1.StatusReasonServiceUnavailable,
-		Message: reason + ": " + message,
+		Message: full,
 		Details: &metav1.StatusDetails{
 			Causes:            []metav1.StatusCause{{Type: metav1.CauseType(reason), Message: message}},
 			RetryAfterSeconds: retryAfterSeconds,
