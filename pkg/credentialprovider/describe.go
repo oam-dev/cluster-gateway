@@ -74,11 +74,16 @@ func (d description) dueAt(interval time.Duration) time.Time {
 	return d.retryAt
 }
 
-// described applies an answer. A CA the answer did not return stays for retention after the newest CA the answer
+// described applies an answer. A CA the answer did not return stays for retention after the newest CA held or
 // returned was first seen.
 func (e *entry) described(a answer, now time.Time, retention time.Duration) {
 	bundle := make([]heldCA, 0, len(a.cas)+len(e.desc.bundle))
 	var newest time.Time
+	for _, h := range e.desc.bundle {
+		if h.firstSeen.After(newest) {
+			newest = h.firstSeen
+		}
+	}
 	for _, p := range a.cas {
 		c := heldCA{pem: p, firstSeen: now}
 		if i := slices.IndexFunc(e.desc.bundle, func(h heldCA) bool { return bytes.Equal(h.pem, p) }); i >= 0 {

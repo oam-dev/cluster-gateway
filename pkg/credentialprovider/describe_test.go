@@ -275,6 +275,31 @@ var _ = Describe("Resolver describe schedule", func() {
 			Expect(described().CA).To(Equal(caB))
 		})
 
+		It("keeps a new CA for the retention when the provider answers with the older CA again", func() {
+			req = f.request(Settings{CARetention: duration(12 * time.Minute)})
+			f.mustResolve(req)
+			f.clk.Step(4 * interval)
+			resolveAndSettle()
+
+			rotate(caB)
+			f.clk.Step(interval)
+			resolveAndSettle()
+			Expect(described().CA).To(Equal(bundle(caB, caA)))
+
+			rotate(caA)
+			f.clk.Step(interval)
+			resolveAndSettle()
+			Expect(described().CA).To(Equal(bundle(caA, caB)))
+
+			// B was first seen 10 minutes ago: it is kept 2 more minutes.
+			f.clk.Step(interval)
+			resolveAndSettle()
+			Expect(described().CA).To(Equal(bundle(caA, caB)))
+			f.clk.Step(interval)
+			resolveAndSettle()
+			Expect(described().CA).To(Equal(caA))
+		})
+
 		It("holds exactly what the provider returned with a retention of 0", func() {
 			req = f.request(Settings{CARetention: duration(0)})
 			f.mustResolve(req)
