@@ -142,19 +142,26 @@ as before (a self-signed certificate in memory, or `--tls-cert-file`).
   certificate in it while that certificate is valid for at least 30 more days
   and covers the Service; otherwise it issues a new one (valid for a year)
   signed by the CA in the Secret, or by a new CA (valid for ten years) if that
-  CA is missing or about to expire. It writes `tls.crt` and `tls.key` to the
-  certificate directory and serves from there. If the Secret cannot be read or
-  written, it retries for about 30 seconds and then exits.
+  CA is missing or about to expire. If the Secret cannot be read or written, it
+  retries for about 30 seconds and then exits.
 - It then sets the APIService `caBundle` and `insecureSkipTLSVerify: false`. A
-  failure here is logged and does not stop the gateway.
+  failure here is logged and does not stop the gateway; if the APIService does
+  not exist yet, the gateway sets it within about 2 seconds of its creation
+  during the first resync period, and within a resync period after that.
+- Last, it writes `tls.crt` and `tls.key` to the certificate directory and
+  serves from there.
 - Every resync period it repeats both steps. The served certificate is reloaded
   from the directory when it changes. An APIService annotated for cert-manager
   injection is left alone, and the gateway logs that once.
-- When the CA is replaced, the old CA stays in the `caBundle` for 24 hours. If
-  the Secret holds no usable CA any more (emptied or overwritten), the CAs in
-  the APIService's `caBundle` take the old CA's place. A replica serves a
-  certificate from a new CA only once the APIService trusts that CA; until then
-  it keeps serving the one it has.
+- When the CA is replaced, the old CA, and any other CA in the APIService's
+  `caBundle`, stays in the `caBundle` for 24 hours, so a Secret whose CA was
+  emptied or overwritten does not drop the CA the APIService trusts. A running
+  replica writes a renewed certificate signed by the CA it already serves at
+  once, but one from a new CA only once the APIService trusts that CA (or does
+  not verify TLS); until then it keeps serving the one it has. If it cannot
+  read the APIService, also when that is forbidden, it keeps that certificate
+  until it is about to expire. A replica that starts during a CA change serves
+  the Secret's certificate at once.
 - Several replicas are safe: the Secret is written with optimistic concurrency,
   so one replica wins and the others adopt its certificate.
 
@@ -205,9 +212,11 @@ is in place. An upgrade with `--reuse-values` from values without a `tls` block
 leaves the mode off.
 
 The first upgrade from a chart without this mode switches the APIService to
-verified TLS as soon as the first new pod starts, while the old pods still
-serve their in-memory self-signed certificate. Until those pods terminate,
-which takes seconds, requests the Service sends to them fail verification.
+verified TLS when Helm patches it, in the same pass as the Deployment and so
+before any new pod has started. From then until the first new pod is Ready
+and the old pods, which serve their in-memory self-signed certificate, have
+left the Service's endpoints, requests fail verification: seconds to tens of
+seconds, depending on how long the new image takes to pull and start.
 
 To switch from cert-manager to this mode, delete the cert-manager
 `Certificate` and its Secret first: a cert-manager Secret has no `ca` key, so
