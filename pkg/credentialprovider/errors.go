@@ -24,6 +24,9 @@ type Error struct {
 	Reason   Reason
 	Provider string
 	Message  string
+
+	code      string // the gRPC code when a provider call failed, for the log
+	requestID string // the request_id of the provider call the error came from, for the log
 }
 
 func (e *Error) Error() string {

@@ -17,6 +17,7 @@ import (
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/klog/v2"
 
 	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/schema"
@@ -165,6 +166,9 @@ func (r *Resolver) load(ctx context.Context, reg *registration, req Request, con
 
 	a, expiry, e := r.fetch(ctx, reg, req, config, old.access, ok)
 	if e != nil {
+		// The message is left out: it carries text the provider chose.
+		klog.ErrorS(nil, "Provider credential load failed", "provider", req.Provider, "cluster", req.Cluster, "refresh", ok,
+			"reason", e.Reason, "code", e.code, "requestID", e.requestID)
 		if !ok {
 			return Access{}, e
 		}
@@ -195,14 +199,15 @@ func (r *Resolver) fetch(ctx context.Context, reg *registration, req Request, co
 		}
 	}
 
-	cred, e := r.getCredential(ctx, reg, req, config, a.Endpoint)
+	id := newRequestID()
+	cred, e := r.getCredential(ctx, reg, req, config, a.Endpoint, id)
 	if e != nil {
 		return Access{}, time.Time{}, e
 	}
 	var expiry time.Time
 	if cred.GetExpiration() != nil {
 		if expiry = cred.GetExpiration().AsTime(); !expiry.After(r.now()) {
-			return Access{}, time.Time{}, &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider,
+			return Access{}, time.Time{}, &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider, requestID: id,
 				Message: "GetCredential: the credential for cluster " + req.Cluster + " expired at " + expiry.UTC().Format(time.RFC3339)}
 		}
 	}
@@ -212,7 +217,7 @@ func (r *Resolver) fetch(ctx context.Context, reg *registration, req Request, co
 	isToken := a.Token != "" && len(a.ClientCertificate) == 0 && len(a.ClientKey) == 0
 	isPair := a.Token == "" && len(a.ClientCertificate) > 0 && len(a.ClientKey) > 0
 	if !isToken && !isPair {
-		return Access{}, time.Time{}, &Error{Reason: ReasonProviderIncompatible, Provider: req.Provider,
+		return Access{}, time.Time{}, &Error{Reason: ReasonProviderIncompatible, Provider: req.Provider, requestID: id,
 			Message: "GetCredential: the credential for cluster " + req.Cluster + " is neither a token nor a complete certificate and key"}
 	}
 	return a, expiry, nil
@@ -234,14 +239,15 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 			return "", nil, e
 		}
 		defer cancel()
+		id := newRequestID()
 		d, err := v1alpha1.NewCredentialProviderClient(cc).DescribeCluster(cctx, &v1alpha1.DescribeClusterRequest{
-			Cluster: req.Cluster, ConfigJson: config, RequestId: newRequestID(), MaxAge: durationpb.New(describeMaxAge),
+			Cluster: req.Cluster, ConfigJson: config, RequestId: id, MaxAge: durationpb.New(describeMaxAge),
 		})
 		if err == nil {
 			return d.GetEndpoint(), d.GetCaPem(), nil
 		}
 		if status.Code(err) != codes.Unimplemented {
-			return "", nil, r.callError(req.Provider, "DescribeCluster", cc, err)
+			return "", nil, r.callError(req.Provider, "DescribeCluster", id, cc, err)
 		}
 	}
 	var c struct {
@@ -259,17 +265,17 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 	return c.Endpoint, ca, nil
 }
 
-func (r *Resolver) getCredential(ctx context.Context, reg *registration, req Request, config []byte, endpoint string) (*v1alpha1.Credential, *Error) {
+func (r *Resolver) getCredential(ctx context.Context, reg *registration, req Request, config []byte, endpoint, requestID string) (*v1alpha1.Credential, *Error) {
 	cc, cctx, cancel, e := r.connect(ctx, reg, req.Provider)
 	if e != nil {
 		return nil, e
 	}
 	defer cancel()
 	cred, err := v1alpha1.NewCredentialProviderClient(cc).GetCredential(cctx, &v1alpha1.CredentialRequest{
-		Cluster: req.Cluster, ConfigJson: config, Endpoint: endpoint, RequestId: newRequestID(), TriggeredBy: req.TriggeredBy,
+		Cluster: req.Cluster, ConfigJson: config, Endpoint: endpoint, RequestId: requestID, TriggeredBy: req.TriggeredBy,
 	})
 	if err != nil {
-		return nil, r.callError(req.Provider, "GetCredential", cc, err)
+		return nil, r.callError(req.Provider, "GetCredential", requestID, cc, err)
 	}
 	return cred, nil
 }
@@ -290,7 +296,7 @@ func (r *Resolver) connect(ctx context.Context, reg *registration, provider stri
 
 // callError maps a gRPC error to the reason the design's error table names. A provider that refused the
 // gateway's token gets a new one on the next call; after UNAVAILABLE the next call dials again.
-func (r *Resolver) callError(provider, method string, cc *grpc.ClientConn, err error) *Error {
+func (r *Resolver) callError(provider, method, requestID string, cc *grpc.ClientConn, err error) *Error {
 	st := status.Convert(err)
 	switch st.Code() {
 	case codes.Unauthenticated:
@@ -307,7 +313,8 @@ func (r *Resolver) callError(provider, method string, cc *grpc.ClientConn, err e
 	case codes.Unimplemented:
 		reason = ReasonProviderIncompatible
 	}
-	return &Error{Reason: reason, Provider: provider, Message: fmt.Sprintf("%s: %s: %s", method, st.Code(), truncate(st.Message()))}
+	return &Error{Reason: reason, Provider: provider, Message: fmt.Sprintf("%s: %s: %s", method, st.Code(), truncate(st.Message())),
+		code: st.Code().String(), requestID: requestID}
 }
 
 // maxProviderText bounds the text a provider chooses that goes into an error.

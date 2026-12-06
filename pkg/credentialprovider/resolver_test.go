@@ -12,6 +12,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/gbytes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -19,6 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/klog/v2"
+	"k8s.io/klog/v2/textlogger"
 	testingclock "k8s.io/utils/clock/testing"
 
 	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
@@ -443,6 +446,41 @@ var _ = Describe("Resolver", func() {
 
 		reject.Store(false)
 		Expect(mustResolve(request()).Token).To(HavePrefix(fakeTokenPrefix))
+	})
+
+	It("logs one line per failed load or refresh, with the reason, gRPC code and request ID and nothing secret", func() {
+		log := gbytes.NewBuffer()
+		klog.SetLogger(textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(log))))
+		DeferCleanup(klog.ClearLogger)
+		lines := func() []string {
+			return strings.Split(strings.TrimSpace(string(log.Contents())), "\n")
+		}
+		expectLine := func(line string, call *v1alpha1.CredentialRequest) {
+			GinkgoHelper()
+			for _, want := range []string{`provider="fake"`, `cluster="spoke"`, `reason="ProviderUnavailable"`, `code="Unavailable"`, `requestID="` + call.GetRequestId() + `"`} {
+				Expect(line).To(ContainSubstring(want))
+			}
+			for _, secret := range []string{"provider-chosen-detail", gatewayToken, fakeTokenPrefix} {
+				Expect(strings.Contains(line, secret)).To(BeFalse(), "the log line holds %q", secret)
+			}
+		}
+
+		prov.set(func() { prov.credentialErr = status.Error(codes.Unavailable, "provider-chosen-detail") })
+		resolveError(request(), ReasonProviderUnavailable)
+		Expect(lines()).To(HaveLen(1))
+		_, c := prov.calls()
+		expectLine(lines()[0], c[0])
+
+		prov.set(func() { prov.credentialErr = nil })
+		mustResolve(request())
+		Expect(lines()).To(HaveLen(1))
+
+		prov.set(func() { prov.credentialErr = status.Error(codes.Unavailable, "provider-chosen-detail") })
+		clk.Step(refreshAfter)
+		mustResolve(request())
+		Expect(lines()).To(HaveLen(2))
+		_, c = prov.calls()
+		expectLine(lines()[1], c[len(c)-1])
 	})
 
 	It("keeps no more than 256 characters of the provider's message", func() {
