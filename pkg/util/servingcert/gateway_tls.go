@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	errors2 "github.com/pkg/errors"
@@ -41,6 +42,9 @@ const (
 )
 
 var reconcilerHook func(genericapiserver.PostStartHookContext) error
+
+// certManagerSkipLogged is set once the gateway has said it leaves a cert-manager APIService alone.
+var certManagerSkipLogged atomic.Bool
 
 func buildSchemeOrDie() *runtime.Scheme {
 	s := runtime.NewScheme()
@@ -243,7 +247,10 @@ func reconcileAPIService(ctx context.Context, c client.Client, apiServiceName st
 	}
 
 	if hasCertManagerAnnotation(apiService) {
-		klog.V(2).InfoS("Not setting the caBundle of the APIService: managed by cert-manager", "apiService", apiServiceName)
+		if certManagerSkipLogged.CompareAndSwap(false, true) {
+			klog.InfoS("Not setting the caBundle of the APIService: managed by cert-manager. The gateway still serves "+
+				"its own certificate, which that CA does not sign; use one of the two", "apiService", apiServiceName)
+		}
 		return nil
 	}
 

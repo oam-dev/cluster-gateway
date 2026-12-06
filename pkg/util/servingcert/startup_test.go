@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -131,6 +132,19 @@ var _ = Describe("Startup", func() {
 		Expect(c.Get(ctx, types.NamespacedName{Name: DefaultAPIServiceName}, updated)).To(Succeed())
 		Expect(Covers(updated.Spec.CABundle, old[CAKey])).To(BeTrue())
 		Expect(Covers(updated.Spec.CABundle, stored.Data[CAKey])).To(BeTrue())
+	})
+
+	It("says once, at the default level, that it leaves an APIService managed by cert-manager alone", func() {
+		certManagerSkipLogged.Store(false)
+		managed := apiService()
+		managed.Annotations = map[string]string{CertManagerInjectCAAnnotation: "vela-system/gateway-cert"}
+		c := newClient(interceptor.Funcs{Create: noCreate}, secretWith(nil), managed)
+
+		Expect(reconcileAPIService(ctx, c, DefaultAPIServiceName, []byte("ca"), gatewayService)).To(Succeed())
+		Expect(reconcileAPIService(ctx, c, DefaultAPIServiceName, []byte("ca"), gatewayService)).To(Succeed())
+
+		klog.Flush()
+		Expect(strings.Count(logs.String(), "managed by cert-manager")).To(Equal(1))
 	})
 
 	It("retries a Secret failure and serves once it clears", func() {
