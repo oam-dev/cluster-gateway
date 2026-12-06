@@ -13,9 +13,11 @@ var _ = Describe("cacheKey", func() {
 			cacheKey("aws", "prod/spoke", config),
 			cacheKey("aws", "prod", []byte(`spoke/{"clusterName":"spoke"}`)),
 			cacheKey("aws", "prod/spoke/", config),
+			cacheKey("ab", "c", config),
+			cacheKey("a", "bc", config),
 		}
 
-		Expect(keys).To(HaveLen(4))
+		Expect(keys).To(HaveLen(6))
 		for i := range keys {
 			for j := range keys {
 				if i != j {
