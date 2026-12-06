@@ -129,3 +129,9 @@ func splitList(v []byte) []string {
 	}
 	return out
 }
+
+func (r *registry) forget(provider string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.parsed, provider)
+}

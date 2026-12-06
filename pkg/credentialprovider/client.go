@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -114,4 +115,26 @@ func shared(ctx context.Context, g *singleflight.Group, key string, fn func(cont
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// drop closes and forgets the provider's connection.
+func (c *clients) drop(provider string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pc := c.conns[provider]; pc != nil {
+		_ = pc.cc.Close()
+		delete(c.conns, provider)
+	}
+}
+
+// close closes every connection.
+func (c *clients) close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var errs []error
+	for provider, pc := range c.conns {
+		errs = append(errs, pc.cc.Close())
+		delete(c.conns, provider)
+	}
+	return errors.Join(errs...)
 }

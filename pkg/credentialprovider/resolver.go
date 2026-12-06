@@ -76,16 +76,16 @@ func New(o Options) *Resolver {
 }
 
 // Resolve checks the gate, the registration and the config on every call, then serves the cache or calls
-// the provider. The error is always *Error. With the gate off or no usable registration, the provider's
-// cached entries are dropped.
+// the provider. The error is always *Error. With the gate off or no usable registration, everything held for
+// the provider is released.
 func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 	if !r.enabled() {
-		r.cache.dropProvider(req.Provider)
+		r.release(req.Provider)
 		return nil, &Error{Reason: ReasonFeatureDisabled, Provider: req.Provider, Message: "the feature gate ClusterCredentialProviders is off"}
 	}
 	reg, err := r.registry.lookup(ctx, req.Provider)
 	if err != nil {
-		r.cache.dropProvider(req.Provider)
+		r.release(req.Provider)
 		return nil, err
 	}
 	config, err := schema.Canonicalize(req.Config)
@@ -123,6 +123,19 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 func (a Access) clone() *Access {
 	a.CA, a.ClientCertificate, a.ClientKey = bytes.Clone(a.CA), bytes.Clone(a.ClientCertificate), bytes.Clone(a.ClientKey)
 	return &a
+}
+
+// release drops the provider's cached entries, connection, parsed registration and gateway token.
+func (r *Resolver) release(provider string) {
+	r.cache.dropProvider(provider)
+	r.clients.drop(provider)
+	r.registry.forget(provider)
+	r.tokens.forget(provider)
+}
+
+// Close closes every provider connection.
+func (r *Resolver) Close() error {
+	return r.clients.close()
 }
 
 // Endpoint returns the cached endpoint for a cluster without calling a provider.

@@ -13,7 +13,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/gbytes"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -692,6 +694,48 @@ var _ = Describe("Resolver", func() {
 		Expect(a.Token).To(HavePrefix(fakeTokenPrefix))
 		_, c := next.calls()
 		Expect(c).To(HaveLen(1))
+	})
+
+	Context("per-provider state", func() {
+		conn := func() *grpc.ClientConn {
+			resolver.clients.mu.Lock()
+			defer resolver.clients.mu.Unlock()
+			if pc := resolver.clients.conns[testProviderName]; pc != nil {
+				return pc.cc
+			}
+			return nil
+		}
+
+		It("is closed by Close", func() {
+			mustResolve(request())
+			cc := conn()
+			Expect(cc).NotTo(BeNil())
+
+			Expect(resolver.Close()).To(Succeed())
+
+			Expect(cc.GetState()).To(Equal(connectivity.Shutdown))
+			Expect(conn()).To(BeNil())
+		})
+
+		It("is released when the provider's registration is gone", func() {
+			mustResolve(request())
+			cc := conn()
+			Expect(cc).NotTo(BeNil())
+
+			Expect(client.CoreV1().Secrets("vela-system").Delete(context.Background(), sdkreg.SecretName(testProviderName), metav1.DeleteOptions{})).To(Succeed())
+			resolveError(request(), ReasonProviderNotRegistered)
+
+			Expect(cc.GetState()).To(Equal(connectivity.Shutdown))
+			Expect(conn()).To(BeNil())
+			resolver.registry.mu.Lock()
+			Expect(resolver.registry.parsed).NotTo(HaveKey(testProviderName))
+			resolver.registry.mu.Unlock()
+			resolver.tokens.mu.Lock()
+			Expect(resolver.tokens.tokens).NotTo(HaveKey(testProviderName))
+			resolver.tokens.mu.Unlock()
+			_, cached := resolver.Endpoint(request())
+			Expect(cached).To(BeFalse())
+		})
 	})
 
 	It("removes an entry idle for 30 minutes, and Endpoint reads the cache only", func() {
