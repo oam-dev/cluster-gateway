@@ -11,12 +11,17 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
-// Seams for specs: the DNS lookup and the deny check DialContext applies.
+// dialAttemptTimeout bounds one address attempt of DialContext when the caller's deadline leaves more.
+const dialAttemptTimeout = 10 * time.Second
+
+// Seams for specs: the DNS lookup, the deny check and the connect to one address that DialContext applies.
 var (
 	lookupIPAddr = net.DefaultResolver.LookupIPAddr
 	dialDenied   = isDenied
+	dialAddr     = (&net.Dialer{}).DialContext
 )
 
 // deniedPrefixes are refused besides loopback, link-local, unspecified and multicast: "this network", and the
@@ -93,12 +98,22 @@ func DialContext(ctx context.Context, network, address string) (net.Conn, error)
 			return nil, fmt.Errorf("host %s resolves to denied address %s (loopback, link-local, unspecified, multicast or cloud metadata)", host, ia.String())
 		}
 	}
-	var d net.Dialer
-	for _, ia := range addrs {
+	for i, ia := range addrs {
 		var conn net.Conn
-		if conn, err = d.DialContext(ctx, network, net.JoinHostPort(ia.String(), port)); err == nil {
+		if conn, err = dialAttempt(ctx, network, net.JoinHostPort(ia.String(), port), len(addrs)-i); err == nil {
 			return conn, nil
 		}
 	}
 	return nil, err
+}
+
+// dialAttempt connects to one address with an equal share of the time left among the addresses not yet tried.
+func dialAttempt(ctx context.Context, network, address string, left int) (net.Conn, error) {
+	timeout := dialAttemptTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline)/time.Duration(left))
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return dialAddr(ctx, network, address)
 }

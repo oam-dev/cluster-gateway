@@ -155,12 +155,55 @@ var _ = Describe("DialContext", func() {
 		Expect(err).To(MatchError(And(ContainSubstring("spoke.example.com"), ContainSubstring("169.254.169.254"))))
 	})
 
-	It("refuses a name that resolves to no address", func() {
+	It("refuses a name that resolves to no address and makes no connection", func() {
 		resolved = nil
 
-		_, err := DialContext(context.Background(), "tcp", "spoke.example.com:443")
+		_, err := DialContext(context.Background(), "tcp", net.JoinHostPort("spoke.example.com", port()))
 
 		Expect(err).To(MatchError(ContainSubstring("spoke.example.com")))
+		Consistently(accepted, 200*time.Millisecond).ShouldNot(Receive())
+	})
+
+	DescribeTable("refuses a denied address in another form and makes no connection",
+		func(ia net.IPAddr, want string) {
+			resolved = []net.IPAddr{ia}
+
+			_, err := DialContext(context.Background(), "tcp", net.JoinHostPort("spoke.example.com", port()))
+
+			Expect(err).To(MatchError(ContainSubstring("denied address " + want)))
+			Consistently(accepted, 200*time.Millisecond).ShouldNot(Receive())
+		},
+		Entry("a 16-byte IPv4-mapped metadata address", net.IPAddr{IP: net.ParseIP("::ffff:169.254.169.254").To16()}, "169.254.169.254"),
+		Entry("a 16-byte IPv4-mapped loopback address", net.IPAddr{IP: net.IPv4(127, 0, 0, 1).To16()}, "127.0.0.1"),
+		Entry("a zoned IPv6 link-local address", net.IPAddr{IP: net.ParseIP("fe80::1"), Zone: "eth0"}, "fe80::1%eth0"),
+		Entry("a zoned IPv6 metadata address", net.IPAddr{IP: net.ParseIP("fd00:ec2::254"), Zone: "eth0"}, "fd00:ec2::254%eth0"),
+	)
+
+	It("gives each address its own share of the deadline, so a blackholed first address does not use all of it", func() {
+		original := dialDenied
+		dialDenied = func(netip.Addr) bool { return false }
+		DeferCleanup(func() { dialDenied = original })
+		resolved = []net.IPAddr{{IP: net.ParseIP("10.255.255.1")}, {IP: net.ParseIP("127.0.0.1")}}
+		originalDial := dialAddr
+		dialAddr = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address == net.JoinHostPort("10.255.255.1", port()) {
+				<-ctx.Done() // blackholed: no answer until the attempt's own time is up
+				return nil, ctx.Err()
+			}
+			return originalDial(ctx, network, address)
+		}
+		DeferCleanup(func() { dialAddr = originalDial })
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		DeferCleanup(cancel)
+
+		conn, err := DialContext(ctx, "tcp", net.JoinHostPort("spoke.example.com", port()))
+
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(conn.Close)
+		Expect(conn.RemoteAddr().String()).To(Equal(listener.Addr().String()))
+		var server net.Conn
+		Eventually(accepted).Should(Receive(&server))
+		DeferCleanup(server.Close)
 	})
 
 	It("returns the lookup error", func() {
