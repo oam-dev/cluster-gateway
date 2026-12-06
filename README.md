@@ -185,10 +185,12 @@ already reads Secrets there. The provider name must be a DNS-1123 label (lower
 case letters, digits and `-`, at most 63 characters); any other name fails with
 `ConfigInvalid`.
 
-Reads of a `ClusterGateway` (get, list, watch) show the credential type only,
-and the endpoint once a proxied request has resolved it; they never call the
-provider and never return a credential. The provider is called only on the
-proxy path, after the request is authorized.
+Reads of a `ClusterGateway` (get, list, watch) show the credential type and,
+when the gateway holds a description of the cluster, its endpoint, its CA bundle
+(`spec.access.endpoint.const.caBundle`) and its cloud status (`status.cloud`).
+Reads use what is in memory. They never call the provider and never return a
+credential. The provider is called only on the proxy path, after the request is
+authorized.
 
 Endpoints a provider returns must be `https`, carry no user info, come with a
 CA, and may not be `localhost` or a name under `.localhost`. They may not
@@ -224,6 +226,8 @@ authenticate to the provider.
 | No registration, more than one, or an incomplete one | 503 | `ProviderNotRegistered` |
 | No shared protocol version, the provider does not implement the call, or the credential is neither a token nor a complete certificate and key | 503 | `ProviderIncompatible` |
 | Provider unreachable, timed out, rejected the gateway's token, the token request failed, the credential is already expired, the registrations cannot be listed, or the credential resolver is not initialized yet | 503, `Retry-After: 5` | `ProviderUnavailable` |
+| The spoke's certificate failed verification and the CA bundle has changed since the request used it | 503, `Retry-After: 1` | `ProviderUnavailable` |
+| The spoke's certificate failed verification and a fresh describe returned the same CA and endpoint | 503 | `CAMismatch` |
 | Provider denied access | 403 | `AccessDenied` |
 | Config fails the schema, provider rejected it, endpoint refused, no endpoint or CA, the `provider` key is missing or not a DNS-1123 label, or the endpoint type is `ClusterProxy` | 503 | `ConfigInvalid` |
 
@@ -249,6 +253,109 @@ answers with are used for those requests. Grant that write access only to
 those you would let edit every cluster Secret, which the same access already
 allows; the provider's own allowlist is what limits the clusters it serves.
 
-**Not covered yet:** a schedule for describing clusters, CA rotation with a
-retained bundle (and the `CAMismatch` reason), and reporting cloud status on
-the `ClusterGateway` object.
+**Two schedules.** The gateway keeps two things per cluster in memory, and
+refreshes each on its own schedule:
+
+- The credential (token or certificate and key). It is renewed at the token
+  refresh interval. Renewing it never calls `DescribeCluster`.
+- The description: the endpoint, the CA bundle and the cloud status. On the
+  first request to a cluster the gateway describes it, then fetches the
+  credential. After that it describes the cluster again on the first request
+  that comes once the describe interval has passed. That request does not wait:
+  it is served with what is held, while one shared call per cluster runs. A
+  cluster that gets no requests is not described. The gateway asks for an
+  answer no older than half the describe interval (`max_age`).
+
+A describe that fails, returns no CA, or returns an endpoint the checks above
+refuse changes nothing in memory. It is tried again on a later request, after a
+wait of 5 seconds that doubles up to 60 seconds. When a describe returns a new
+endpoint, the gateway fetches a credential for it and switches the endpoint and
+the credential together. If that fetch fails, the old endpoint stays.
+
+**CA bundle.** A CA comes only from `DescribeCluster`, never from the spoke's
+TLS handshake. The gateway trusts every CA in the bundle it holds: the CAs the
+provider returned last, plus the CAs it returned before and has stopped
+returning. Those older CAs stay for the CA retention, counted from the moment
+the newest CA was first seen. They are removed at the next describe after that.
+With a CA retention of 0 the bundle is exactly what the provider returned last.
+After a restart the bundle holds only what the provider returns then. So when
+the cloud rotates the spoke's CA and the provider returns both CAs for a while,
+requests keep working through the switch.
+
+**A rejected certificate.** When the spoke's certificate fails verification on
+a proxied request (normal or upgrade), the gateway does not retry the request,
+because its body may not be replayable. It answers:
+
+- `ProviderUnavailable` with `Retry-After: 1` when the bundle held now differs
+  from the one the request used. No provider call is made.
+- Otherwise it describes the cluster with `max_age` 0, at most once a minute
+  per cluster:
+  - The CA bundle or the endpoint changed: `ProviderUnavailable` with
+    `Retry-After: 1`. The next request uses the new bundle.
+  - Nothing changed, or the cluster was already described this way in the last
+    minute: `CAMismatch`, with no retry hint. The message names the cluster and
+    the endpoint. This points to a misconfiguration or to something intercepting
+    the connection, not to a rotation.
+  - The describe failed: `ProviderUnavailable` with `Retry-After: 5`.
+
+**Settings.** Three settings control the schedules. A flag sets the default for
+the hub. An annotation on the cluster Secret overrides it for one cluster. The
+values are Go durations, such as `90s`, `10m` or `24h`.
+
+| Setting | Flag | Annotation on the cluster Secret | Built-in default | Limits |
+| --- | --- | --- | --- | --- |
+| Token refresh interval | `--token-refresh-interval` | `cluster.core.oam.dev/token-refresh-interval` | 80% of the credential's life | Can only renew sooner. A value above 80% of the life falls back to 80%, with one log line. Under 5s is raised to 5s. |
+| Describe interval | `--describe-interval` | `cluster.core.oam.dev/describe-interval` | `5m` | Under 30s is raised to 30s, with one log line. |
+| CA retention | `--ca-retention` | `cluster.core.oam.dev/ca-retention` | `168h` | 0 drops a CA as soon as the provider stops returning it. |
+
+- The annotation wins over the flag, and the flag wins over the built-in
+  default.
+- An annotation that is not a Go duration, or is negative, is ignored and the
+  hub default applies. The gateway logs this once per cluster and value.
+- An annotation of `0` for the token refresh or describe interval means the hub
+  default. An annotation of `0` for the CA retention means 0.
+- A flag of `0` for the token refresh or describe interval means the built-in
+  default. A negative flag stops the gateway at start-up.
+- A changed annotation takes effect on the next request to that cluster.
+
+With the chart, the flags are set by these values. Each flag is passed only
+when its value is set, so an empty value keeps the built-in default:
+
+```yaml
+clusterCredentialProviders:
+  tokenRefreshInterval: 5m
+  describeInterval: 10m
+  caRetention: 24h
+```
+
+A cluster Secret that overrides two of them:
+
+```yaml
+metadata:
+  annotations:
+    cluster.core.oam.dev/describe-interval: 2m
+    cluster.core.oam.dev/ca-retention: 12h
+```
+
+**Cloud status.** For a provider with the `describe` capability, reads of the
+`ClusterGateway` show what the cloud last said about the cluster's control
+plane:
+
+```yaml
+status:
+  cloud:
+    phase: Updating          # Ready, Updating, Degraded, Unavailable or Unknown
+    version: "1.35"
+    issues:
+    - code: NodeGroupDegraded
+      message: one node group is degraded
+      severity: Warning      # Error or Warning
+    observedAt: "2026-12-01T10:15:00Z"
+```
+
+`observedAt` is the time the provider gives for its answer. It is absent when
+the provider gives none. At most 20 issues are kept, and each message is cut to
+256 characters. The provider's free-form details are not shown. The field is
+absent until the gateway has described the cluster, and for a provider without
+the `describe` capability. Reads take it from memory and never call the
+provider.
