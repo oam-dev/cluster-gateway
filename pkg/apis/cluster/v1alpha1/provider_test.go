@@ -16,47 +16,25 @@ package v1alpha1
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
-	"math/big"
 	"net"
-	"reflect"
 	"sync"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/status"
-	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/apiserver/pkg/endpoints/request"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/pointer"
 
-	cpapi "github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
-	sdkreg "github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
 	"github.com/oam-dev/cluster-gateway/pkg/common"
 	"github.com/oam-dev/cluster-gateway/pkg/config"
-	"github.com/oam-dev/cluster-gateway/pkg/credentialprovider"
-	"github.com/oam-dev/cluster-gateway/pkg/featuregates"
 	"github.com/oam-dev/cluster-gateway/pkg/options"
 	"github.com/oam-dev/cluster-gateway/pkg/util/cert"
 	"github.com/oam-dev/cluster-gateway/pkg/util/loopback"
@@ -68,7 +46,7 @@ const (
 	providerCluster = "spoke-b"
 	providerSpoke   = "https://spoke.example.test:6443"
 	providerToken   = "provider-minted-token"
-	providerSchema  = `{"type":"object","properties":{"clusterName":{"type":"string"}}}`
+	providerConfig  = `{"clusterName":"spoke-b"}`
 )
 
 // specDecision is what the loopback authorizer answers. loopback.SetAuthorizer takes effect once per
@@ -81,88 +59,58 @@ func (specAuthorizer) Authorize(context.Context, authorizer.Attributes) (authori
 	return specDecision, "", nil
 }
 
-// fakeProvider serves the CredentialProvider service over TLS on 127.0.0.1. DescribeCluster answers with
-// providerSpoke and its own CA; GetCredential with the credential set on it. err replaces both answers.
-type fakeProvider struct {
-	cpapi.UnimplementedCredentialProviderServer
-	ca   []byte
-	addr string
-
-	mu         sync.Mutex
-	credential *cpapi.Credential
-	err        error
-	describes  int
-	requests   []*cpapi.CredentialRequest
+// fakeResolver stands in for the server's ProviderResolver: Resolve answers with access or err, Endpoint with
+// endpoint, and both record what they were asked.
+type fakeResolver struct {
+	mu        sync.Mutex
+	access    ProviderAccess
+	err       error
+	endpoint  string
+	requests  []ProviderRequest
+	endpoints []ProviderRequest
 }
 
-func startFakeProvider() *fakeProvider {
-	ca, serving := servingPair()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	Expect(err).NotTo(HaveOccurred())
-	p := &fakeProvider{ca: ca, addr: lis.Addr().String(), credential: &cpapi.Credential{Value: &cpapi.Credential_Token{Token: providerToken}}}
-	s := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{serving}, MinVersion: tls.VersionTLS12})))
-	cpapi.RegisterCredentialProviderServer(s, p)
-	go func() { _ = s.Serve(lis) }()
-	DeferCleanup(s.Stop)
-	return p
-}
-
-func (p *fakeProvider) set(f func()) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	f()
-}
-
-func (p *fakeProvider) calls() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.describes + len(p.requests)
-}
-
-func (p *fakeProvider) DescribeCluster(context.Context, *cpapi.DescribeClusterRequest) (*cpapi.ClusterDescription, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.describes++
-	if p.err != nil {
-		return nil, p.err
+func (f *fakeResolver) Resolve(_ context.Context, req ProviderRequest) (*ProviderAccess, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, req)
+	if f.err != nil {
+		return nil, f.err
 	}
-	return &cpapi.ClusterDescription{Endpoint: providerSpoke, CaPem: p.ca}, nil
+	a := f.access
+	return &a, nil
 }
 
-func (p *fakeProvider) GetCredential(_ context.Context, r *cpapi.CredentialRequest) (*cpapi.Credential, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.requests = append(p.requests, r)
-	if p.err != nil {
-		return nil, p.err
-	}
-	return p.credential, nil
+func (f *fakeResolver) Endpoint(req ProviderRequest) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.endpoints = append(f.endpoints, req)
+	return f.endpoint
 }
 
-// servingPair returns a CA and a serving certificate it signed for 127.0.0.1.
-func servingPair() ([]byte, tls.Certificate) {
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	Expect(err).NotTo(HaveOccurred())
-	caTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "provider-ca"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
-	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
-	Expect(err).NotTo(HaveOccurred())
-	caCert, err := x509.ParseCertificate(caDER)
-	Expect(err).NotTo(HaveOccurred())
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	Expect(err).NotTo(HaveOccurred())
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "provider"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
-		KeyUsage:    x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
-	Expect(err).NotTo(HaveOccurred())
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+func (f *fakeResolver) set(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn()
+}
+
+func (f *fakeResolver) resolved() []ProviderRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ProviderRequest(nil), f.requests...)
+}
+
+func (f *fakeResolver) peeked() []ProviderRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ProviderRequest(nil), f.endpoints...)
+}
+
+func providerStatusError(code int32, reason string, retryAfter int32) error {
+	return &apierrors.StatusError{ErrStatus: metav1.Status{
+		Status: metav1.StatusFailure, Code: code, Message: reason + ": provider " + providerName + ": refused",
+		Details: &metav1.StatusDetails{Causes: []metav1.StatusCause{{Type: metav1.CauseType(reason)}}, RetryAfterSeconds: retryAfter},
+	}}
 }
 
 func providerClusterSecret(endpointType ClusterEndpointType, data map[string][]byte) *corev1.Secret {
@@ -179,27 +127,6 @@ func providerClusterSecret(endpointType ClusterEndpointType, data map[string][]b
 	}
 }
 
-func providerRegistration(p *fakeProvider) *corev1.Secret {
-	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: testNamespace,
-			Name:      sdkreg.SecretName(providerName),
-			Labels:    map[string]string{sdkreg.LabelProvider: providerName},
-		},
-		Data: map[string][]byte{
-			sdkreg.KeyEndpoint:         []byte(p.addr),
-			sdkreg.KeyCA:               p.ca,
-			sdkreg.KeyProtocolVersions: []byte("v1alpha1"),
-			sdkreg.KeyCapabilities:     []byte("describe"),
-			sdkreg.KeySchema:           []byte(providerSchema),
-		},
-	}
-}
-
-func setGate(enabled bool) {
-	Expect(utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(featuregates.ClusterCredentialProviders): enabled})).To(Succeed())
-}
-
 func statusOf(err error) metav1.Status {
 	var se *apierrors.StatusError
 	Expect(errors.As(err, &se)).To(BeTrue(), "error %v is not a StatusError", err)
@@ -208,9 +135,35 @@ func statusOf(err error) metav1.Status {
 	return se.ErrStatus
 }
 
+// useProviderSpecs installs a fake clientset holding the Provider cluster Secret, the fake resolver and the
+// spec authorizer for one spec, and restores the previous globals after it.
+func useProviderSpecs() (*fakeResolver, *k8sfake.Clientset) {
+	prevOCM, prevNamespace, prevAuthz := options.OCMIntegration, config.SecretNamespace, config.AuthorizateProxySubpath
+	prevSecretControl, prevKubeClient, prevResolver := singleton.GetSecretControl(), singleton.GetKubeClient(), getProviderResolver()
+	DeferCleanup(func() {
+		options.OCMIntegration, config.SecretNamespace, config.AuthorizateProxySubpath = prevOCM, prevNamespace, prevAuthz
+		singleton.SetSecretControl(prevSecretControl)
+		singleton.SetKubeClient(prevKubeClient)
+		SetProviderResolver(prevResolver)
+		specDecision = authorizer.DecisionAllow
+	})
+	options.OCMIntegration, config.SecretNamespace, config.AuthorizateProxySubpath = false, testNamespace, false
+
+	resolver := &fakeResolver{endpoint: "", access: ProviderAccess{Endpoint: providerSpoke, CA: []byte("provider-ca"), Token: providerToken}}
+	client := k8sfake.NewClientset(providerClusterSecret(ClusterEndpointTypeConst, map[string][]byte{
+		"provider":        []byte(providerName),
+		"provider-config": []byte(providerConfig),
+	}))
+	singleton.SetSecretControl(cert.NewDirectApiSecretControl(testNamespace, client))
+	singleton.SetKubeClient(client)
+	SetProviderResolver(resolver)
+	loopback.SetAuthorizer(specAuthorizer{})
+	return resolver, client
+}
+
 var _ = Describe("Provider credential type", func() {
 	var (
-		provider *fakeProvider
+		resolver *fakeResolver
 		client   *k8sfake.Clientset
 		storage  *ClusterGateway
 		caller   context.Context
@@ -231,51 +184,7 @@ var _ = Describe("Provider credential type", func() {
 	}
 
 	BeforeEach(func() {
-		prevOCM, prevNamespace, prevAuthz := options.OCMIntegration, config.SecretNamespace, config.AuthorizateProxySubpath
-		prevSecretControl, prevKubeClient, prevResolver := singleton.GetSecretControl(), singleton.GetKubeClient(), singleton.GetCredentialResolver()
-		prevGate := utilfeature.DefaultMutableFeatureGate.Enabled(featuregates.ClusterCredentialProviders)
-		DeferCleanup(func() {
-			options.OCMIntegration, config.SecretNamespace, config.AuthorizateProxySubpath = prevOCM, prevNamespace, prevAuthz
-			singleton.SetSecretControl(prevSecretControl)
-			singleton.SetKubeClient(prevKubeClient)
-			singleton.SetCredentialResolver(prevResolver)
-			setGate(prevGate)
-			specDecision = authorizer.DecisionAllow
-		})
-		options.OCMIntegration, config.SecretNamespace, config.AuthorizateProxySubpath = false, testNamespace, false
-		setGate(true)
-
-		provider = startFakeProvider()
-		client = k8sfake.NewClientset(providerRegistration(provider), providerClusterSecret(ClusterEndpointTypeConst, map[string][]byte{
-			"provider":        []byte(providerName),
-			"provider-config": []byte(`{"clusterName":"spoke-b"}`),
-		}))
-		client.PrependReactor("create", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
-			tr := a.(k8stesting.CreateActionImpl).GetObject().(*authnv1.TokenRequest).DeepCopy()
-			tr.Status = authnv1.TokenRequestStatus{Token: "gateway-token", ExpirationTimestamp: metav1.NewTime(time.Now().Add(10 * time.Minute))}
-			return true, tr, nil
-		})
-		singleton.SetSecretControl(cert.NewDirectApiSecretControl(testNamespace, client))
-		singleton.SetKubeClient(client)
-		singleton.SetCredentialResolver(credentialprovider.New(credentialprovider.Options{
-			Enabled: func() bool {
-				return utilfeature.DefaultMutableFeatureGate.Enabled(featuregates.ClusterCredentialProviders)
-			},
-			Secrets: func(ctx context.Context, name string) ([]*corev1.Secret, error) {
-				l, err := client.CoreV1().Secrets(testNamespace).List(ctx, metav1.ListOptions{LabelSelector: sdkreg.LabelProvider + "=" + name})
-				if err != nil {
-					return nil, err
-				}
-				out := make([]*corev1.Secret, 0, len(l.Items))
-				for i := range l.Items {
-					out = append(out, &l.Items[i])
-				}
-				return out, nil
-			},
-			Client:   client,
-			Identity: func() (string, string, error) { return testNamespace, "cluster-gateway", nil },
-		}))
-		loopback.SetAuthorizer(specAuthorizer{})
+		resolver, client = useProviderSpecs()
 		storage = &ClusterGateway{}
 		caller = request.WithUser(context.Background(), &user.DefaultInfo{Name: "alice"})
 	})
@@ -301,22 +210,29 @@ var _ = Describe("Provider credential type", func() {
 			return []*ClusterGateway{got.(*ClusterGateway), &list.(*ClusterGatewayList).Items[0], health.(*ClusterGateway)}
 		}
 
-		It("Get, List and health show the type only, no endpoint, and call no provider", func() {
+		It("Get, List and health show the type only, no endpoint, and resolve nothing", func() {
 			for _, gw := range readAll() {
 				expectTypeOnly(gw, "")
 			}
-			Expect(provider.calls()).To(BeZero())
+			Expect(resolver.resolved()).To(BeEmpty())
 		})
 
-		It("show the endpoint once a proxied request resolved it, still with the type only", func() {
-			_, err := storage.getWithCredential(caller, providerCluster)
-			Expect(err).NotTo(HaveOccurred())
-			calls := provider.calls()
+		It("show the endpoint the resolver already holds, still with the type only", func() {
+			resolver.set(func() { resolver.endpoint = providerSpoke })
 
 			for _, gw := range readAll() {
 				expectTypeOnly(gw, providerSpoke)
 			}
-			Expect(provider.calls()).To(Equal(calls))
+			Expect(resolver.resolved()).To(BeEmpty())
+			Expect(resolver.peeked()).To(ContainElement(ProviderRequest{Cluster: providerCluster, Provider: providerName, Config: []byte(providerConfig)}))
+		})
+
+		It("show no endpoint before a resolver is installed", func() {
+			SetProviderResolver(nil)
+
+			for _, gw := range readAll() {
+				expectTypeOnly(gw, "")
+			}
 		})
 	})
 
@@ -327,19 +243,17 @@ var _ = Describe("Provider credential type", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(gw.Spec.Access.Endpoint).To(Equal(&ClusterEndpoint{
 				Type:  ClusterEndpointTypeConst,
-				Const: &ClusterEndpointConst{Address: providerSpoke, CABundle: provider.ca},
+				Const: &ClusterEndpointConst{Address: providerSpoke, CABundle: []byte("provider-ca")},
 			}))
 			Expect(gw.Spec.Access.Credential).To(Equal(&ClusterAccessCredential{Type: CredentialTypeProvider, ServiceAccountToken: providerToken}))
-			Expect(provider.requests).To(HaveLen(1))
-			Expect(provider.requests[0].GetCluster()).To(Equal(providerCluster))
-			Expect(provider.requests[0].GetTriggeredBy()).To(Equal("alice"))
+			Expect(resolver.resolved()).To(Equal([]ProviderRequest{{
+				Cluster: providerCluster, Provider: providerName, Config: []byte(providerConfig), TriggeredBy: "alice",
+			}}))
 		})
 
 		It("returns a client certificate pair", func() {
-			provider.set(func() {
-				provider.credential = &cpapi.Credential{Value: &cpapi.Credential_ClientCertificate{
-					ClientCertificate: &cpapi.ClientCertificate{CertPem: []byte("cert-pem"), KeyPem: []byte("key-pem")},
-				}}
+			resolver.set(func() {
+				resolver.access = ProviderAccess{Endpoint: providerSpoke, CA: []byte("provider-ca"), ClientCertificate: []byte("cert-pem"), ClientKey: []byte("key-pem")}
 			})
 
 			gw, err := storage.getWithCredential(caller, providerCluster)
@@ -354,7 +268,7 @@ var _ = Describe("Provider credential type", func() {
 		It("ignores an endpoint in the Secret and never sets Insecure", func() {
 			useClusterSecret(providerClusterSecret(ClusterEndpointTypeConst, map[string][]byte{
 				"provider":        []byte(providerName),
-				"provider-config": []byte(`{"clusterName":"spoke-b"}`),
+				"provider-config": []byte(providerConfig),
 				"endpoint":        []byte("https://elsewhere.example.test"),
 			}))
 
@@ -364,26 +278,11 @@ var _ = Describe("Provider credential type", func() {
 			Expect(gw.Spec.Access.Endpoint.Const.Address).To(Equal(providerSpoke))
 			Expect(gw.Spec.Access.Endpoint.Const.Insecure).To(BeNil())
 		})
-
-		It("feeds NewConfigFromCluster a host, CA, token and the guarded dialer", func() {
-			gw, err := storage.getWithCredential(caller, providerCluster)
-			Expect(err).NotTo(HaveOccurred())
-
-			cfg, err := NewConfigFromCluster(context.Background(), gw)
-
-			Expect(err).NotTo(HaveOccurred())
-			Expect(cfg.Host).To(Equal(providerSpoke))
-			Expect(cfg.CAData).To(Equal(provider.ca))
-			Expect(cfg.ServerName).To(Equal("spoke.example.test"))
-			Expect(cfg.BearerToken).To(Equal(providerToken))
-			Expect(cfg.Insecure).To(BeFalse())
-			Expect(reflect.ValueOf(cfg.Dial).Pointer()).To(Equal(reflect.ValueOf(credentialprovider.DialContext).Pointer()))
-		})
 	})
 
 	Context("Connect", func() {
-		DescribeTable("returns the provider error as an API status",
-			func(setup func(), code int32, reason credentialprovider.Reason, retryAfter int32) {
+		DescribeTable("returns the error of a Provider cluster as an API status",
+			func(setup func(), code int32, reason string, retryAfter int32) {
 				setup()
 
 				s := statusOf(connect(providerCluster))
@@ -393,40 +292,45 @@ var _ = Describe("Provider credential type", func() {
 				Expect(s.Details.RetryAfterSeconds).To(Equal(retryAfter))
 				Expect(s.Message).NotTo(ContainSubstring(providerToken))
 			},
-			Entry("gate off", func() { setGate(false) }, int32(503), credentialprovider.ReasonFeatureDisabled, int32(0)),
-			Entry("provider refuses", func() {
-				provider.set(func() { provider.err = status.Error(codes.PermissionDenied, "role refuses") })
-			}, int32(403), credentialprovider.ReasonAccessDenied, int32(0)),
-			Entry("provider down", func() {
-				provider.set(func() { provider.err = status.Error(codes.Unavailable, "cloud down") })
-			}, int32(503), credentialprovider.ReasonProviderUnavailable, int32(5)),
+			Entry("the resolver's own status, unchanged", func() {
+				resolver.set(func() { resolver.err = providerStatusError(403, "AccessDenied", 0) })
+			}, int32(403), "AccessDenied", int32(0)),
+			Entry("the resolver's retry hint, unchanged", func() {
+				resolver.set(func() { resolver.err = providerStatusError(503, "ProviderUnavailable", 5) })
+			}, int32(503), "ProviderUnavailable", int32(5)),
 			Entry("ClusterProxy endpoint type", func() {
 				useClusterSecret(providerClusterSecret(ClusterEndpointTypeClusterProxy, map[string][]byte{
 					"provider":        []byte(providerName),
-					"provider-config": []byte(`{"clusterName":"spoke-b"}`),
+					"provider-config": []byte(providerConfig),
 				}))
-			}, int32(503), credentialprovider.ReasonConfigInvalid, int32(0)),
+			}, int32(503), "ConfigInvalid", int32(0)),
 			Entry("no provider key", func() {
 				useClusterSecret(providerClusterSecret(ClusterEndpointTypeConst, map[string][]byte{
-					"provider-config": []byte(`{"clusterName":"spoke-b"}`),
+					"provider-config": []byte(providerConfig),
 				}))
-			}, int32(503), credentialprovider.ReasonConfigInvalid, int32(0)),
-			Entry("resolver not set up", func() { singleton.SetCredentialResolver(nil) }, int32(503), credentialprovider.ReasonProviderUnavailable, int32(5)),
+			}, int32(503), "ConfigInvalid", int32(0)),
+			Entry("resolver not set up", func() { SetProviderResolver(nil) }, int32(503), "ProviderUnavailable", int32(5)),
 		)
 
-		It("refuses an unauthorized caller before any provider call", func() {
+		It("names the cluster, not an empty provider, when the provider key is missing", func() {
+			useClusterSecret(providerClusterSecret(ClusterEndpointTypeConst, map[string][]byte{"provider-config": []byte(providerConfig)}))
+
+			Expect(statusOf(connect(providerCluster)).Message).To(Equal("ConfigInvalid: cluster spoke-b: missing secret data key: provider"))
+		})
+
+		It("refuses an unauthorized caller before resolving", func() {
 			config.AuthorizateProxySubpath = true
 			specDecision = authorizer.DecisionDeny
 
 			Expect(connect(providerCluster)).To(MatchError(ContainSubstring("forbidden")))
-			Expect(provider.calls()).To(BeZero())
+			Expect(resolver.resolved()).To(BeEmpty())
 		})
 
 		It("resolves the credential for an authorized caller", func() {
 			config.AuthorizateProxySubpath = true
 
 			Expect(connect(providerCluster)).To(Succeed())
-			Expect(provider.calls()).To(Equal(2))
+			Expect(resolver.resolved()).To(HaveLen(1))
 		})
 
 		It("keeps the no-such-cluster error for an authorized caller", func() {
@@ -442,7 +346,38 @@ var _ = Describe("Provider credential type", func() {
 			}}}
 		}
 
-		It("sets the certificate pair, verifies the CA and dials through the guard", func() {
+		It("sets the host, CA, server name and token, and dials through ProviderDial", func() {
+			var dialed string
+			prev := ProviderDial
+			DeferCleanup(func() { ProviderDial = prev })
+			ProviderDial = func(_ context.Context, _, address string) (net.Conn, error) {
+				dialed = address
+				return nil, errors.New("not dialing in this spec")
+			}
+
+			cfg, err := NewConfigFromCluster(context.Background(), gateway([]byte("ca"), nil, &ClusterAccessCredential{Type: CredentialTypeProvider, ServiceAccountToken: providerToken}))
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.Host).To(Equal(providerSpoke))
+			Expect(cfg.CAData).To(Equal([]byte("ca")))
+			Expect(cfg.ServerName).To(Equal("spoke.example.test"))
+			Expect(cfg.BearerToken).To(Equal(providerToken))
+			Expect(cfg.Insecure).To(BeFalse())
+			_, err = cfg.Dial(context.Background(), "tcp", "spoke.example.test:6443")
+			Expect(err).To(MatchError("not dialing in this spec"))
+			Expect(dialed).To(Equal("spoke.example.test:6443"))
+		})
+
+		It("refuses every dial until the server sets ProviderDial", func() {
+			cfg, err := NewConfigFromCluster(context.Background(), gateway([]byte("ca"), nil, &ClusterAccessCredential{Type: CredentialTypeProvider, ServiceAccountToken: providerToken}))
+			Expect(err).NotTo(HaveOccurred())
+
+			_, err = cfg.Dial(context.Background(), "tcp", "spoke.example.test:6443")
+
+			Expect(err).To(MatchError(ContainSubstring("not set up")))
+		})
+
+		It("sets the certificate pair and no token", func() {
 			cfg, err := NewConfigFromCluster(context.Background(), gateway([]byte("ca"), nil, &ClusterAccessCredential{
 				Type: CredentialTypeProvider, X509: &X509{Certificate: []byte("cert-pem"), PrivateKey: []byte("key-pem")},
 			}))
@@ -452,7 +387,6 @@ var _ = Describe("Provider credential type", func() {
 			Expect(cfg.KeyData).To(Equal([]byte("key-pem")))
 			Expect(cfg.BearerToken).To(BeEmpty())
 			Expect(cfg.Insecure).To(BeFalse())
-			Expect(reflect.ValueOf(cfg.Dial).Pointer()).To(Equal(reflect.ValueOf(credentialprovider.DialContext).Pointer()))
 		})
 
 		DescribeTable("refuses a Provider cluster that would skip the CA check",

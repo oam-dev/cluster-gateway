@@ -1,0 +1,101 @@
+/*
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"sync/atomic"
+
+	"github.com/pkg/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// ProviderRequest asks the credential provider of a Provider cluster for access to it.
+type ProviderRequest struct {
+	Cluster     string // cluster name
+	Provider    string // Secret key "provider"
+	Config      []byte // Secret key "provider-config"
+	TriggeredBy string // user of the proxied request, audit only
+}
+
+// ProviderAccess is what the credential provider returned for a Provider cluster.
+type ProviderAccess struct {
+	Endpoint          string // https URL
+	CA                []byte // PEM, never empty
+	Token             string // set for a bearer token
+	ClientCertificate []byte // set with ClientKey for a certificate pair
+	ClientKey         []byte
+}
+
+// ProviderResolver resolves Provider clusters. The server binary installs one with SetProviderResolver; this
+// package only declares what it needs, so that importing the API types does not pull in the provider SDK.
+type ProviderResolver interface {
+	// Resolve returns the access to a cluster. Every error it returns is an *apierrors.StatusError, which the
+	// proxy subresource hands to the caller as it is.
+	Resolve(ctx context.Context, req ProviderRequest) (*ProviderAccess, error)
+	// Endpoint returns the endpoint already held for a cluster without calling a provider, empty if none.
+	Endpoint(req ProviderRequest) string
+}
+
+var providerResolver atomic.Pointer[ProviderResolver]
+
+// SetProviderResolver installs the resolver for Provider clusters; nil removes it.
+func SetProviderResolver(r ProviderResolver) {
+	if r == nil {
+		providerResolver.Store(nil)
+		return
+	}
+	providerResolver.Store(&r)
+}
+
+func getProviderResolver() ProviderResolver {
+	if r := providerResolver.Load(); r != nil {
+		return *r
+	}
+	return nil
+}
+
+// ProviderDial dials the spoke of a Provider cluster. The server binary sets it to the guarded dialer before
+// it serves; until then every dial is refused.
+var ProviderDial = func(context.Context, string, string) (net.Conn, error) {
+	return nil, errors.New("the dialer for Provider clusters is not set up")
+}
+
+func dialProvider(ctx context.Context, network, address string) (net.Conn, error) {
+	return ProviderDial(ctx, network, address)
+}
+
+// providerError marks an error of a Provider cluster, which Connect returns to the caller as it is.
+type providerError struct{ err error }
+
+func (e providerError) Error() string { return e.err.Error() }
+
+// providerStatus builds the error the proxy subresource returns for a Provider cluster the gateway refuses
+// before asking its provider, in the shape a ProviderResolver uses.
+func providerStatus(reason, message string, retryAfterSeconds int32) error {
+	return providerError{&apierrors.StatusError{ErrStatus: metav1.Status{
+		Status:  metav1.StatusFailure,
+		Code:    http.StatusServiceUnavailable,
+		Reason:  metav1.StatusReasonServiceUnavailable,
+		Message: reason + ": " + message,
+		Details: &metav1.StatusDetails{
+			Causes:            []metav1.StatusCause{{Type: metav1.CauseType(reason), Message: message}},
+			RetryAfterSeconds: retryAfterSeconds,
+		},
+	}}}
+}

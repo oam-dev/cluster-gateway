@@ -42,8 +42,10 @@ import (
 	netutils "k8s.io/utils/net"
 
 	"github.com/oam-dev/cluster-gateway/pkg/config"
+	"github.com/oam-dev/cluster-gateway/pkg/credentialprovider"
 	"github.com/oam-dev/cluster-gateway/pkg/metrics"
 	"github.com/oam-dev/cluster-gateway/pkg/options"
+	"github.com/oam-dev/cluster-gateway/pkg/providerwiring"
 	"github.com/oam-dev/cluster-gateway/pkg/util/loopback"
 	"github.com/oam-dev/cluster-gateway/pkg/util/scheme"
 	"github.com/oam-dev/cluster-gateway/pkg/util/singleton"
@@ -240,7 +242,13 @@ func runServer(ctx context.Context, o *genericoptions.RecommendedOptions) error 
 	loopback.SetLoopbackMasterClientConfig(serverConfig.ClientConfig)
 	loopback.SetAuthorizer(genericServer.Authorizer)
 
-	if err := genericServer.AddPostStartHook("init-master-loopback-client", singleton.InitLoopbackClient); err != nil {
+	clusterv1alpha1.ProviderDial = credentialprovider.DialContext
+	if err := genericServer.AddPostStartHook("init-master-loopback-client", func(ctx genericapiserver.PostStartHookContext) error {
+		if err := singleton.InitLoopbackClient(ctx); err != nil {
+			return err
+		}
+		return providerwiring.Register(ctx)
+	}); err != nil {
 		return err
 	}
 

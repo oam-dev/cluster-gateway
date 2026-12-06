@@ -32,12 +32,10 @@ import (
 	"k8s.io/utils/strings/slices"
 
 	"github.com/oam-dev/cluster-gateway/pkg/config"
-	"github.com/oam-dev/cluster-gateway/pkg/credentialprovider"
 	"github.com/oam-dev/cluster-gateway/pkg/featuregates"
 	"github.com/oam-dev/cluster-gateway/pkg/metrics"
 
 	"github.com/pkg/errors"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
@@ -158,9 +156,9 @@ func (c *ClusterGatewayProxy) Connect(ctx context.Context, id string, options ru
 	// Resolved after the authorization check, so a refused caller never makes a provider issue a credential.
 	clusterGateway, err := c.Parent.getWithCredential(ctx, id)
 	if err != nil {
-		var providerErr *credentialprovider.Error
+		var providerErr providerError
 		if errors.As(err, &providerErr) {
-			return nil, &apierrors.StatusError{ErrStatus: *providerErr.Status()}
+			return nil, providerErr.err
 		}
 		return nil, fmt.Errorf("no such cluster %v", id)
 	}

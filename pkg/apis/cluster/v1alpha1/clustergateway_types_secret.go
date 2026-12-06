@@ -14,7 +14,6 @@ import (
 
 	"github.com/oam-dev/cluster-gateway/pkg/common"
 	"github.com/oam-dev/cluster-gateway/pkg/config"
-	"github.com/oam-dev/cluster-gateway/pkg/credentialprovider"
 	"github.com/oam-dev/cluster-gateway/pkg/featuregates"
 	"github.com/oam-dev/cluster-gateway/pkg/options"
 	"github.com/oam-dev/cluster-gateway/pkg/util/exec"
@@ -282,30 +281,29 @@ func convert(ctx context.Context, caData []byte, apiServerEndpoint string, insec
 // credential provider, never from the Secret or a ManagedCluster, and the endpoint is never insecure. With
 // withCredential false no provider is called: the endpoint is shown only when the resolver already holds it.
 func convertProvider(ctx context.Context, secret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
-	req := credentialprovider.Request{Cluster: secret.Name, Provider: string(secret.Data["provider"]), Config: secret.Data["provider-config"]}
+	req := ProviderRequest{Cluster: secret.Name, Provider: string(secret.Data["provider"]), Config: secret.Data["provider-config"]}
 	if ClusterEndpointType(secret.Labels[common.LabelKeyClusterEndpointType]) == ClusterEndpointTypeClusterProxy {
-		return nil, &credentialprovider.Error{Reason: credentialprovider.ReasonConfigInvalid, Provider: req.Provider,
-			Message: "cluster " + secret.Name + ": the endpoint type ClusterProxy is not supported with the credential type Provider"}
+		return nil, providerStatus("ConfigInvalid", "cluster "+secret.Name+": the endpoint type ClusterProxy is not supported with the credential type Provider", 0)
 	}
-	resolver := singleton.GetCredentialResolver()
+	resolver := getProviderResolver()
 	endpoint := &ClusterEndpointConst{}
 	credential := &ClusterAccessCredential{Type: CredentialTypeProvider}
 	switch {
 	case !withCredential:
 		if resolver != nil {
-			endpoint.Address, _ = resolver.Endpoint(req)
+			endpoint.Address = resolver.Endpoint(req)
 		}
 	case req.Provider == "":
-		return nil, &credentialprovider.Error{Reason: credentialprovider.ReasonConfigInvalid, Message: "cluster " + secret.Name + ": missing secret data key: provider"}
+		return nil, providerStatus("ConfigInvalid", "cluster "+secret.Name+": missing secret data key: provider", 0)
 	case resolver == nil:
-		return nil, &credentialprovider.Error{Reason: credentialprovider.ReasonProviderUnavailable, Provider: req.Provider, Message: "the credential resolver is not initialized"}
+		return nil, providerStatus("ProviderUnavailable", "provider "+req.Provider+": the credential resolver is not initialized", 5)
 	default:
 		if u, ok := request.UserFrom(ctx); ok {
 			req.TriggeredBy = u.GetName()
 		}
 		access, err := resolver.Resolve(ctx, req)
 		if err != nil {
-			return nil, err
+			return nil, providerError{err}
 		}
 		endpoint.Address, endpoint.CABundle = access.Endpoint, access.CA
 		credential.ServiceAccountToken = access.Token
