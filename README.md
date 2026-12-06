@@ -219,6 +219,9 @@ renders its `caBundle`: the gateway sets it before it serves. Because the field
 is in no manifest, neither `helm upgrade` nor a GitOps sync changes it, and no
 `ignoreDifferences` is needed for the APIService. On a fresh install the
 APIService is unavailable for the few seconds before the gateway sets it.
+Turning the mode off on an existing install renders `insecureSkipTLSVerify:
+true` with `caBundle: null`, so the upgrade also removes the `caBundle` the
+gateway set; the API server refuses the two together.
 
 Flux's helm-controller runs Helm, so it behaves like `helm install`. Argo CD
 renders the chart with `helm template`, where `lookup` finds nothing, so it

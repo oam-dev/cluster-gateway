@@ -19,5 +19,8 @@ spec:
   # or GitOps sync touches it.
   insecureSkipTLSVerify: false
   {{- else }}
+  # null removes a caBundle the gateway set while the mode was on; the API server
+  # rejects insecureSkipTLSVerify together with a caBundle.
   insecureSkipTLSVerify: true
+  caBundle: null
   {{- end }}

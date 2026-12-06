@@ -174,7 +174,10 @@ var _ = Describe("Serving certificate", func() {
 		Expect(apiServiceRules(objs)).To(BeEmpty())
 		spec := apiServiceSpec(objs)
 		Expect(spec).To(HaveKeyWithValue("insecureSkipTLSVerify", true))
-		Expect(spec).NotTo(HaveKey("caBundle"))
+	})
+
+	It("clears the caBundle the gateway wrote when tls.autoGenerateCert is turned off, which insecureSkipTLSVerify needs", func() {
+		Expect(apiServiceSpec(render(namespace, certOff))).To(HaveKeyWithValue("caBundle", BeNil()))
 	})
 
 	It("keeps the cluster proxy mounts next to the certificate directory", func() {
