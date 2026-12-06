@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -23,23 +24,21 @@ import (
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/schema"
 )
 
-// describeMaxAge lets the provider answer DescribeCluster from its own cache: half its default describe interval of
-// 5 minutes, so a gateway restart or a new replica does not ask the cloud once per cluster.
-const describeMaxAge = 150 * time.Second
-
 type Options struct {
 	Enabled  func() bool          // the ClusterCredentialProviders gate
 	Secrets  SecretLister         // registration Secrets
 	Client   kubernetes.Interface // TokenRequest
 	Identity Identity
 	Now      func() time.Time // nil means time.Now
+	Defaults Settings         // the hub defaults
 }
 
 type Request struct {
-	Cluster     string // cluster name
-	Provider    string // Secret key "provider"
-	Config      []byte // Secret key "provider-config"
-	TriggeredBy string // user of the proxied request, audit only
+	Cluster     string   // cluster name
+	Provider    string   // Secret key "provider"
+	Config      []byte   // Secret key "provider-config"
+	TriggeredBy string   // user of the proxied request, audit only
+	Settings    Settings // the cluster's own settings; not part of the cache key
 }
 
 type Access struct {
@@ -58,6 +57,8 @@ type Resolver struct {
 	clients  *clients
 	cache    *cache
 	now      func() time.Time
+	defaults Settings
+	logged   sync.Map // the settings logged once
 }
 
 func New(o Options) *Resolver {
@@ -72,6 +73,7 @@ func New(o Options) *Resolver {
 		clients:  newClients(now),
 		cache:    newCache(),
 		now:      now,
+		defaults: o.Defaults,
 	}
 }
 
@@ -101,13 +103,13 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 			Message: "provider-config of cluster " + req.Cluster + " " + fieldErrors(err)}
 	}
 
-	s, key := slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config)
+	s, key, set := slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config), r.settings(req)
 	now := r.now()
-	if e, ok := r.cache.get(s, key, now); ok && now.Before(e.refreshAt) {
+	if e, ok := r.cache.get(s, key, now); ok && now.Before(r.refreshAt(e, req, set)) {
 		return e.access.clone(), nil
 	}
 	v, err := shared(ctx, &r.cache.group, key, func(ctx context.Context) (any, error) {
-		a, e := r.load(ctx, reg, req, config, s, key)
+		a, e := r.load(ctx, reg, req, config, s, key, set)
 		if e != nil {
 			return nil, e
 		}
@@ -187,17 +189,17 @@ func fieldErrors(err error) string {
 
 // load runs once per key at a time. A new entry starts from the cluster's endpoint and CA; a refresh asks
 // for the credential only and keeps them.
-func (r *Resolver) load(ctx context.Context, reg *registration, req Request, config []byte, s slot, key string) (Access, *Error) {
+func (r *Resolver) load(ctx context.Context, reg *registration, req Request, config []byte, s slot, key string, set settings) (Access, *Error) {
 	now := r.now()
 	old, ok := r.cache.peek(s, key)
 	switch {
-	case ok && now.Before(old.refreshAt):
+	case ok && now.Before(r.refreshAt(old, req, set)):
 		return old.access, nil // refreshed by the round that ended just before this one
 	case ok && now.Before(old.retryAt):
 		return serveStale(old, now)
 	}
 
-	a, expiry, e := r.fetch(ctx, reg, req, config, old.access, ok)
+	a, expiry, e := r.fetch(ctx, reg, req, config, old.access, ok, set)
 	if e != nil {
 		// The message is left out: it carries text the provider chose.
 		klog.ErrorS(nil, "Provider credential load failed", "provider", req.Provider, "cluster", req.Cluster, "refresh", ok,
@@ -220,11 +222,11 @@ func (r *Resolver) load(ctx context.Context, reg *registration, req Request, con
 
 // fetch gets a credential, and first the endpoint and CA when there is no cached entry. The expiry is zero
 // when the provider gave none; a credential that is already expired is ProviderUnavailable.
-func (r *Resolver) fetch(ctx context.Context, reg *registration, req Request, config []byte, old Access, cached bool) (Access, time.Time, *Error) {
+func (r *Resolver) fetch(ctx context.Context, reg *registration, req Request, config []byte, old Access, cached bool, set settings) (Access, time.Time, *Error) {
 	a := Access{Endpoint: old.Endpoint, CA: old.CA}
 	if !cached {
 		var e *Error
-		if a.Endpoint, a.CA, e = r.describe(ctx, reg, req, config); e != nil {
+		if a.Endpoint, a.CA, e = r.describe(ctx, reg, req, config, set.describe/2); e != nil {
 			return Access{}, time.Time{}, e
 		}
 		if err := CheckEndpoint(a.Endpoint, a.CA); err != nil {
@@ -256,6 +258,18 @@ func (r *Resolver) fetch(ctx context.Context, reg *registration, req Request, co
 	return a, expiry, nil
 }
 
+// refreshAt is when the credential is refreshed: at the token refresh interval in effect or at 80% of its life,
+// whichever is sooner, and not sooner than minRefresh after its fetch.
+func (r *Resolver) refreshAt(e entry, req Request, s settings) time.Time {
+	refresh := e.life * 8 / 10
+	if s.refresh > refresh {
+		r.logOnce(req.Cluster, "token refresh interval", s.refresh, "Using 80% of the credential's life instead of a longer token refresh interval")
+	} else if s.refresh > 0 {
+		refresh = s.refresh
+	}
+	return e.fetchedAt.Add(max(refresh, minRefresh))
+}
+
 func serveStale(e entry, now time.Time) (Access, *Error) {
 	if e.servable(now) {
 		return e.access, nil
@@ -265,7 +279,7 @@ func serveStale(e entry, now time.Time) (Access, *Error) {
 
 // describe returns the cluster's endpoint and CA from DescribeCluster, or from the config keys endpoint and
 // caData when the provider does not describe clusters.
-func (r *Resolver) describe(ctx context.Context, reg *registration, req Request, config []byte) (string, []byte, *Error) {
+func (r *Resolver) describe(ctx context.Context, reg *registration, req Request, config []byte, maxAge time.Duration) (string, []byte, *Error) {
 	if reg.describe {
 		cc, cctx, cancel, e := r.connect(ctx, reg, req.Provider)
 		if e != nil {
@@ -274,7 +288,7 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 		defer cancel()
 		id := newRequestID()
 		d, err := v1alpha1.NewCredentialProviderClient(cc).DescribeCluster(cctx, &v1alpha1.DescribeClusterRequest{
-			Cluster: req.Cluster, ConfigJson: config, RequestId: id, MaxAge: durationpb.New(describeMaxAge),
+			Cluster: req.Cluster, ConfigJson: config, RequestId: id, MaxAge: durationpb.New(maxAge),
 		})
 		if err == nil {
 			return d.GetEndpoint(), d.GetCaPem(), nil

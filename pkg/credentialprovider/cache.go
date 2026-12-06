@@ -29,21 +29,21 @@ type entry struct {
 	key        string // the cacheKey of the config the access was resolved for
 	access     Access
 	staleUntil time.Time // a stale entry is served until then
-	refreshAt  time.Time
+	fetchedAt  time.Time
+	life       time.Duration // the credential's life at fetchedAt, at most maxCredentialLife
 	lastUsed   time.Time
 	retryAt    time.Time     // after a failed refresh, no provider call before this
 	backoff    time.Duration // the last wait; zero after a success
 	lastError  *Error        // the last failed refresh
 }
 
-// newEntry refreshes at 80% of the credential's life, but not sooner than minRefresh. A zero expiry means the
-// provider gave none.
+// newEntry holds a credential fetched now. A zero expiry means the provider gave none.
 func newEntry(key string, a Access, expiry, now time.Time) entry {
 	life, staleUntil := defaultCredentialLife, now.Add(noExpiryStaleFor)
 	if !expiry.IsZero() {
 		life, staleUntil = min(expiry.Sub(now), maxCredentialLife), expiry.Add(-staleMargin)
 	}
-	return entry{key: key, access: a, staleUntil: staleUntil, refreshAt: now.Add(max(life*8/10, minRefresh)), lastUsed: now}
+	return entry{key: key, access: a, staleUntil: staleUntil, fetchedAt: now, life: life, lastUsed: now}
 }
 
 // servable reports whether a stale entry may still be served: until staleMargin before its expiry, or for
