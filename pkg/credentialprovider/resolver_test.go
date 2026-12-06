@@ -415,7 +415,7 @@ var _ = Describe("Resolver", func() {
 		Expect(credentialCalls()).To(Equal(calls + 3))
 	})
 
-	It("keeps serving a credential without an expiry that fails to refresh", func() {
+	It("serves a credential without an expiry that fails to refresh for one hour after its last fetch", func() {
 		prov.set(func() {
 			prov.credential = &v1alpha1.Credential{Value: &v1alpha1.Credential_Token{Token: "fake-spoke-forever"}}
 		})
@@ -424,9 +424,69 @@ var _ = Describe("Resolver", func() {
 		prov.set(func() { prov.credentialErr = status.Error(codes.Unavailable, "down") })
 		clk.Step(8 * time.Minute)
 		Expect(mustResolve(request()).Token).To(Equal("fake-spoke-forever"))
-		clk.Step(20 * time.Minute) // past any life the cache gives a credential without an expiry
+		clk.Step(20 * time.Minute) // past the 10 minutes of life the cache gives a credential without an expiry
 		Expect(mustResolve(request()).Token).To(Equal("fake-spoke-forever"))
-		expectCalls(1, 3)
+		clk.Step(20 * time.Minute) // steps under 30 minutes, so the idle sweep keeps the entry
+		Expect(mustResolve(request()).Token).To(Equal("fake-spoke-forever"))
+		clk.Step(12*time.Minute - time.Second)
+		Expect(mustResolve(request()).Token).To(Equal("fake-spoke-forever"))
+		expectCalls(1, 5)
+
+		clk.Step(time.Second)
+		resolveError(request(), ReasonProviderUnavailable)
+		expectCalls(1, 5)
+	})
+
+	Context("when the provider sets an expiry", func() {
+		expiringAt := func(at time.Time) {
+			prov.set(func() {
+				prov.credential = &v1alpha1.Credential{Value: &v1alpha1.Credential_Token{Token: "fake-spoke-expiring"}, Expiration: timestamppb.New(at)}
+			})
+		}
+
+		DescribeTable("refuses a credential that is already expired, and keeps nothing",
+			func(offset time.Duration) {
+				expiringAt(clk.Now().Add(offset))
+
+				resolveError(request(), ReasonProviderUnavailable)
+				resolveError(request(), ReasonProviderUnavailable)
+
+				expectCalls(2, 2)
+			},
+			Entry("expiring now", time.Duration(0)),
+			Entry("expired a minute ago", -time.Minute),
+		)
+
+		It("keeps serving the old credential, with the backoff, when a refresh returns an expired one", func() {
+			first := mustResolve(request())
+			clk.Step(refreshAfter)
+			expiringAt(clk.Now().Add(-time.Second))
+
+			Expect(mustResolve(request()).Token).To(Equal(first.Token))
+			clk.Step(5*time.Second - time.Millisecond)
+			Expect(mustResolve(request()).Token).To(Equal(first.Token))
+			expectCalls(1, 2)
+		})
+
+		It("does not call the provider on every request for a credential about to expire", func() {
+			expiringAt(clk.Now().Add(time.Second))
+			mustResolve(request())
+
+			clk.Step(900 * time.Millisecond)
+			mustResolve(request())
+
+			expectCalls(1, 1)
+		})
+
+		It("serves a credential with a far expiry from the cache", func() {
+			expiringAt(time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC))
+			mustResolve(request())
+
+			clk.Step(29 * time.Minute)
+			mustResolve(request())
+
+			expectCalls(1, 1)
+		})
 	})
 
 	DescribeTable("drops the entry when a refresh is refused",

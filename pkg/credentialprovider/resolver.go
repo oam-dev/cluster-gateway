@@ -130,18 +130,7 @@ func (r *Resolver) load(ctx context.Context, reg *registration, req Request, con
 		return serveStale(old, now)
 	}
 
-	a := Access{Endpoint: old.access.Endpoint, CA: old.access.CA}
-	if !ok {
-		var e *Error
-		if a.Endpoint, a.CA, e = r.describe(ctx, reg, req, config); e != nil {
-			return Access{}, e
-		}
-		if err := CheckEndpoint(a.Endpoint, a.CA); err != nil {
-			return Access{}, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "cluster " + req.Cluster + ": " + err.Error()}
-		}
-	}
-
-	cred, e := r.getCredential(ctx, reg, req, config, a.Endpoint)
+	a, expiry, e := r.fetch(ctx, reg, req, config, old.access, ok)
 	if e != nil {
 		if !ok {
 			return Access{}, e
@@ -155,15 +144,39 @@ func (r *Resolver) load(ctx context.Context, reg *registration, req Request, con
 		r.cache.put(key, old)
 		return serveStale(old, now)
 	}
+	r.cache.put(key, newEntry(req.Provider, a, expiry, now))
+	return a, nil
+}
+
+// fetch gets a credential, and first the endpoint and CA when there is no cached entry. The expiry is zero
+// when the provider gave none; a credential that is already expired is ProviderUnavailable.
+func (r *Resolver) fetch(ctx context.Context, reg *registration, req Request, config []byte, old Access, cached bool) (Access, time.Time, *Error) {
+	a := Access{Endpoint: old.Endpoint, CA: old.CA}
+	if !cached {
+		var e *Error
+		if a.Endpoint, a.CA, e = r.describe(ctx, reg, req, config); e != nil {
+			return Access{}, time.Time{}, e
+		}
+		if err := CheckEndpoint(a.Endpoint, a.CA); err != nil {
+			return Access{}, time.Time{}, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "cluster " + req.Cluster + ": " + err.Error()}
+		}
+	}
+
+	cred, e := r.getCredential(ctx, reg, req, config, a.Endpoint)
+	if e != nil {
+		return Access{}, time.Time{}, e
+	}
+	var expiry time.Time
+	if cred.GetExpiration() != nil {
+		if expiry = cred.GetExpiration().AsTime(); !expiry.After(r.now()) {
+			return Access{}, time.Time{}, &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider,
+				Message: "GetCredential: the credential for cluster " + req.Cluster + " expired at " + expiry.UTC().Format(time.RFC3339)}
+		}
+	}
 	a.Token = cred.GetToken()
 	a.ClientCertificate = cred.GetClientCertificate().GetCertPem()
 	a.ClientKey = cred.GetClientCertificate().GetKeyPem()
-	var expiry time.Time
-	if cred.GetExpiration() != nil {
-		expiry = cred.GetExpiration().AsTime()
-	}
-	r.cache.put(key, newEntry(req.Provider, a, expiry, now))
-	return a, nil
+	return a, expiry, nil
 }
 
 func serveStale(e entry, now time.Time) (Access, *Error) {

@@ -11,6 +11,9 @@ import (
 
 const (
 	defaultCredentialLife = 10 * time.Minute
+	noExpiryStaleFor      = time.Hour      // a credential without an expiry is served at most this long after its fetch
+	maxCredentialLife     = 24 * time.Hour // bounds the life used for the refresh point, so a far expiry cannot overflow
+	minRefresh            = 5 * time.Second
 	staleMargin           = 30 * time.Second
 	firstBackoff          = 5 * time.Second
 	maxBackoff            = time.Minute
@@ -19,27 +22,30 @@ const (
 )
 
 type entry struct {
-	provider  string
-	access    Access
-	expiry    time.Time // zero: the provider gave none
-	refreshAt time.Time
-	lastUsed  time.Time
-	retryAt   time.Time     // after a failed refresh, no provider call before this
-	backoff   time.Duration // the last wait; zero after a success
-	lastError *Error        // the last failed refresh
+	provider   string
+	access     Access
+	staleUntil time.Time // a stale entry is served until then
+	refreshAt  time.Time
+	lastUsed   time.Time
+	retryAt    time.Time     // after a failed refresh, no provider call before this
+	backoff    time.Duration // the last wait; zero after a success
+	lastError  *Error        // the last failed refresh
 }
 
+// newEntry refreshes at 80% of the credential's life, but not sooner than minRefresh. A zero expiry means the
+// provider gave none.
 func newEntry(provider string, a Access, expiry, now time.Time) entry {
-	life := defaultCredentialLife
+	life, staleUntil := defaultCredentialLife, now.Add(noExpiryStaleFor)
 	if !expiry.IsZero() {
-		life = expiry.Sub(now)
+		life, staleUntil = min(expiry.Sub(now), maxCredentialLife), expiry.Add(-staleMargin)
 	}
-	return entry{provider: provider, access: a, expiry: expiry, refreshAt: now.Add(life * 8 / 10), lastUsed: now}
+	return entry{provider: provider, access: a, staleUntil: staleUntil, refreshAt: now.Add(max(life*8/10, minRefresh)), lastUsed: now}
 }
 
-// servable reports whether a stale entry may still be served: until staleMargin before its expiry, or always without one.
+// servable reports whether a stale entry may still be served: until staleMargin before its expiry, or for
+// noExpiryStaleFor after its fetch without one.
 func (e entry) servable(now time.Time) bool {
-	return e.expiry.IsZero() || now.Before(e.expiry.Add(-staleMargin))
+	return now.Before(e.staleUntil)
 }
 
 // cache holds resolved access per provider, cluster and canonical config. Memory only.
