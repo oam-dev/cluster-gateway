@@ -1,0 +1,167 @@
+package servingcert
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
+	genericoptions "k8s.io/apiserver/pkg/server/options"
+	"k8s.io/klog/v2"
+	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+var _ = Describe("Startup", func() {
+	// noWait retries without sleeping.
+	noWait := wait.Backoff{Steps: 5}
+
+	var (
+		ctx     context.Context
+		o       *genericoptions.RecommendedOptions
+		certDir string
+		logs    *bytes.Buffer
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		o = genericoptions.NewRecommendedOptions("", nil)
+		certDir = GinkgoT().TempDir()
+		DeferCleanup(func() { reconcilerHook = nil })
+
+		logs = &bytes.Buffer{}
+		klog.LogToStderr(false)
+		klog.SetOutput(logs)
+		DeferCleanup(func() {
+			klog.Flush()
+			klog.SetOutput(os.Stderr)
+			klog.LogToStderr(true)
+		})
+	})
+
+	apiService := func() *apiregistrationv1.APIService {
+		return &apiregistrationv1.APIService{
+			ObjectMeta: metav1.ObjectMeta{Name: DefaultAPIServiceName},
+			Spec: apiregistrationv1.APIServiceSpec{
+				Service:               &apiregistrationv1.ServiceReference{Namespace: gatewayService.Namespace, Name: gatewayService.Name},
+				InsecureSkipTLSVerify: true,
+			},
+		}
+	}
+
+	newClient := func(funcs interceptor.Funcs, objs ...client.Object) client.Client {
+		return interceptor.NewClient(fake.NewClientBuilder().WithScheme(buildSchemeOrDie()).WithObjects(objs...).Build(), funcs)
+	}
+
+	run := func(c client.Client) error {
+		svc := gatewayService
+		return startup(ctx, o, c, noWait, secretNamespace, secretName, &svc, certDir)
+	}
+
+	expectServing := func(c client.Client) {
+		GinkgoHelper()
+		secret := storedSecret(c)
+		Expect(o.SecureServing.ServerCert.CertKey.CertFile).To(Equal(filepath.Join(certDir, CertKey)))
+		Expect(o.SecureServing.ServerCert.CertKey.KeyFile).To(Equal(filepath.Join(certDir, KeyKey)))
+		Expect(os.ReadFile(o.SecureServing.ServerCert.CertKey.CertFile)).To(Equal(secret.Data[CertKey]))
+		Expect(os.ReadFile(o.SecureServing.ServerCert.CertKey.KeyFile)).To(Equal(secret.Data[KeyKey]))
+		Expect(reconcilerHook).NotTo(BeNil())
+		klog.Flush()
+		expectNoPrivateKey(logs.String(), secret.Data[KeyKey], secret.Data[CAKeyKey])
+	}
+
+	It("writes the certificate files and sets the APIService caBundle", func() {
+		c := newClient(interceptor.Funcs{Create: noCreate}, secretWith(nil), apiService())
+
+		Expect(run(c)).To(Succeed())
+
+		expectServing(c)
+		updated := &apiregistrationv1.APIService{}
+		Expect(c.Get(ctx, types.NamespacedName{Name: DefaultAPIServiceName}, updated)).To(Succeed())
+		Expect(updated.Spec.CABundle).To(Equal(storedSecret(c).Data[CAKey]))
+		Expect(updated.Spec.InsecureSkipTLSVerify).To(BeFalse())
+	})
+
+	It("retries a Secret failure and serves once it clears", func() {
+		failures := 3
+		c := newClient(interceptor.Funcs{
+			Create: noCreate,
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isSecret := obj.(*corev1.Secret); isSecret && failures > 0 {
+					failures--
+					return apierrors.NewServiceUnavailable("etcd is restarting")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}, secretWith(nil), apiService())
+
+		Expect(run(c)).To(Succeed())
+
+		Expect(failures).To(BeZero())
+		expectServing(c)
+	})
+
+	It("fails after the bounded retries when the Secret cannot be read, and serves nothing", func() {
+		attempts := 0
+		c := newClient(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isSecret := obj.(*corev1.Secret); isSecret {
+					attempts++
+					return apierrors.NewServiceUnavailable("etcd is down")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}, secretWith(nil), apiService())
+
+		Expect(run(c)).To(MatchError(ContainSubstring("etcd is down")))
+
+		Expect(attempts).To(Equal(noWait.Steps))
+		Expect(o.SecureServing.ServerCert.CertKey.CertFile).To(BeEmpty())
+		Expect(reconcilerHook).To(BeNil())
+		Expect(os.ReadDir(certDir)).To(BeEmpty())
+	})
+
+	It("fails with the operator's instructions when the Secret does not exist", func() {
+		c := newClient(interceptor.Funcs{Create: noCreate}, apiService())
+
+		Expect(run(c)).To(MatchError(ContainSubstring("does not exist and cluster-gateway may not create it")))
+	})
+
+	DescribeTable("serves anyway when the APIService cannot be read or patched, and leaves it to the background loop",
+		func(funcs interceptor.Funcs) {
+			funcs.Create = noCreate
+			c := newClient(funcs, secretWith(nil), apiService())
+
+			Expect(run(c)).To(Succeed())
+
+			expectServing(c)
+			Expect(logs.String()).To(ContainSubstring("APIService"))
+		},
+		Entry("forbidden read", interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isAPIService := obj.(*apiregistrationv1.APIService); isAPIService {
+					return apierrors.NewForbidden(schema.GroupResource{Group: "apiregistration.k8s.io", Resource: "apiservices"}, key.Name, nil)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}),
+		Entry("failed update", interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, isAPIService := obj.(*apiregistrationv1.APIService); isAPIService {
+					return apierrors.NewServiceUnavailable("apiserver is restarting")
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}),
+	)
+})

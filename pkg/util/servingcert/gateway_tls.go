@@ -87,13 +87,39 @@ func Prepare(ctx context.Context, o *genericoptions.RecommendedOptions) error {
 	if err != nil {
 		return errors2.Wrapf(err, "failed to create client for serving cert management")
 	}
+	return startup(ctx, o, ctrlClient, startupBackoff, secretNamespace, secretName, svc, certDir)
+}
 
-	res, err := EnsureClusterGatewayTLS(ctx, ctrlClient, secretNamespace, secretName, svc, config.ClusterGatewayAPIService)
+// startupBackoff bounds the attempts to get a serving cert before the gateway gives up: 5 tries over about 30s.
+var startupBackoff = wait.Backoff{Duration: 2 * time.Second, Factor: 2, Steps: 5}
+
+// startup gets the serving cert, retried with backoff and fatal after that, because
+// the gateway cannot serve without it. It then writes the cert files and sets the
+// APIService caBundle; a failure there is only logged, the background loop repairs it.
+func startup(ctx context.Context, o *genericoptions.RecommendedOptions, c client.Client, backoff wait.Backoff,
+	secretNamespace, secretName string, svc *Service, certDir string) error {
+	var res *Result
+	var servingSvc Service
+	var lastErr error
+	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
+		res, servingSvc, lastErr = ensureServingSecret(ctx, c, secretNamespace, secretName, svc, config.ClusterGatewayAPIService)
+		if lastErr != nil {
+			klog.ErrorS(lastErr, "Failed to get the cluster-gateway serving cert, retrying")
+		}
+		return lastErr == nil, nil
+	})
+	if lastErr != nil {
+		return errors2.Wrapf(lastErr, "failed to get the cluster-gateway serving cert")
+	}
 	if err != nil {
-		return errors2.Wrapf(err, "failed to ensure cluster-gateway serving cert and caBundle")
+		return err
 	}
 
-	if o != nil && o.SecureServing != nil && len(o.SecureServing.ServerCert.CertKey.CertFile) == 0 && res != nil {
+	if err := reconcileAPIService(ctx, c, config.ClusterGatewayAPIService, res.CABundle, servingSvc); err != nil {
+		klog.ErrorS(err, "Failed to set the APIService caBundle at startup; the background reconciler retries it")
+	}
+
+	if o != nil && o.SecureServing != nil && len(o.SecureServing.ServerCert.CertKey.CertFile) == 0 {
 		certFile := filepath.Join(certDir, CertKey)
 		keyFile := filepath.Join(certDir, KeyKey)
 		if _, err := WriteFileIfChanged(certFile, res.Cert); err != nil {
@@ -109,7 +135,7 @@ func Prepare(ctx context.Context, o *genericoptions.RecommendedOptions) error {
 	reconcilerHook = func(hookCtx genericapiserver.PostStartHookContext) error {
 		go StartBackgroundReconciler(
 			hookCtx,
-			ctrlClient,
+			c,
 			secretNamespace,
 			secretName,
 			svc,
@@ -140,11 +166,21 @@ func EnsureClusterGatewayTLS(ctx context.Context, c client.Client, secretNamespa
 	if apiServiceName == "" {
 		apiServiceName = DefaultAPIServiceName
 	}
+	res, servingSvc, err := ensureServingSecret(ctx, c, secretNamespace, secretName, svc, apiServiceName)
+	if err != nil {
+		return nil, err
+	}
+	if err := reconcileAPIService(ctx, c, apiServiceName, res.CABundle, servingSvc); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
 
-	apiService := &apiregistrationv1.APIService{}
-	var found bool
-
+// ensureServingSecret makes sure the Secret holds a serving cert valid for svc. If svc
+// is nil, it deduces the Service from the APIService spec and returns it.
+func ensureServingSecret(ctx context.Context, c client.Client, secretNamespace, secretName string, svc *Service, apiServiceName string) (*Result, Service, error) {
 	if svc == nil {
+		apiService := &apiregistrationv1.APIService{}
 		pollInterval := 100 * time.Millisecond
 		pollTimeout := 10 * time.Second
 		getErr := c.Get(ctx, types.NamespacedName{Name: apiServiceName}, apiService)
@@ -158,50 +194,49 @@ func EnsureClusterGatewayTLS(ctx context.Context, c client.Client, secretNamespa
 				return false, nil
 			})
 			if pollErr != nil {
-				return nil, errors2.Wrapf(pollErr, "failed waiting for APIService %s to deduce cluster-gateway Service", apiServiceName)
+				return nil, Service{}, errors2.Wrapf(pollErr, "failed waiting for APIService %s to deduce cluster-gateway Service", apiServiceName)
 			}
 		} else if getErr != nil {
-			return nil, errors2.Wrapf(getErr, "failed to get APIService %s", apiServiceName)
+			return nil, Service{}, errors2.Wrapf(getErr, "failed to get APIService %s", apiServiceName)
 		}
-		found = true
 		ref := apiService.Spec.Service
 		if ref == nil {
-			return nil, fmt.Errorf("APIService %s has no service reference, cannot determine TLS SANs", apiServiceName)
+			return nil, Service{}, fmt.Errorf("APIService %s has no service reference, cannot determine TLS SANs", apiServiceName)
 		}
 		svc = &Service{Namespace: ref.Namespace, Name: ref.Name}
-	} else {
-		err := c.Get(ctx, types.NamespacedName{Name: apiServiceName}, apiService)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return nil, errors2.Wrapf(err, "failed to get APIService %s", apiServiceName)
-		}
-		found = err == nil
 	}
 
 	res, err := EnsureSecret(ctx, c, secretNamespace, secretName, *svc)
 	if err != nil {
-		return nil, err
+		return nil, Service{}, err
+	}
+	return res, *svc, nil
+}
+
+// reconcileAPIService sets the caBundle of the APIService, unless it is missing, does
+// not point at svc, or is managed by cert-manager.
+func reconcileAPIService(ctx context.Context, c client.Client, apiServiceName string, caBundle []byte, svc Service) error {
+	apiService := &apiregistrationv1.APIService{}
+	if err := c.Get(ctx, types.NamespacedName{Name: apiServiceName}, apiService); err != nil {
+		if apierrors.IsNotFound(err) {
+			klog.V(2).InfoS("APIService not found yet; skipping caBundle reconcile for now", "apiService", apiServiceName)
+			return nil
+		}
+		return errors2.Wrapf(err, "failed to get APIService %s", apiServiceName)
 	}
 
-	if !found {
-		klog.V(2).InfoS("APIService not found yet; skipping caBundle reconcile for now", "apiService", apiServiceName)
-		return res, nil
-	}
-
-	if !pointsAt(apiService, *svc) {
+	if !pointsAt(apiService, svc) {
 		klog.V(2).InfoS("Not setting the caBundle of the APIService: it does not point at cluster-gateway Service",
 			"apiService", apiServiceName, "service", svc.Namespace+"/"+svc.Name)
-		return res, nil
+		return nil
 	}
 
 	if hasCertManagerAnnotation(apiService) {
 		klog.V(2).InfoS("Not setting the caBundle of the APIService: managed by cert-manager", "apiService", apiServiceName)
-		return res, nil
+		return nil
 	}
 
-	if err = ensureAPIServiceCABundle(ctx, c, apiServiceName, res.CABundle, *svc); err != nil {
-		return nil, err
-	}
-	return res, nil
+	return ensureAPIServiceCABundle(ctx, c, apiServiceName, caBundle, svc)
 }
 
 // pointsAt reports whether the APIService forwards requests to the Service svc.
