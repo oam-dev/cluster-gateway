@@ -18,14 +18,13 @@ import (
 )
 
 // scheduleFixture is a resolver against the test provider and the fake cloud on a fake clock, built from
-// defaults in JustBeforeEach, with the klog output captured in log.
+// JustBeforeEach, with the klog output captured in log.
 type scheduleFixture struct {
 	clk      *testingclock.FakeClock
 	cloud    *fake.Cloud
 	client   *k8sfake.Clientset
 	prov     *testProvider
 	spokeCA  []byte
-	defaults Settings
 	resolver *Resolver
 	log      *gbytes.Buffer
 }
@@ -40,7 +39,6 @@ func newScheduleFixture() *scheduleFixture {
 		f.client = gatewayClient(&atomic.Bool{}, f.clk.Now)
 		f.prov = startTestProvider("127.0.0.1:0", f.client, fake.NewProvider(f.cloud))
 		writeRegistration(f.client, "1", f.prov.addr, f.prov.ca, "credential,describe")
-		f.defaults = Settings{}
 		f.log = gbytes.NewBuffer()
 		klog.SetLogger(textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(f.log))))
 		DeferCleanup(klog.ClearLogger)
@@ -52,7 +50,6 @@ func newScheduleFixture() *scheduleFixture {
 			Client:   f.client,
 			Identity: func() (string, string, error) { return "vela-system", "cluster-gateway", nil },
 			Now:      f.clk.Now,
-			Defaults: f.defaults,
 		})
 	})
 	return f

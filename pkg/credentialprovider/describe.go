@@ -1,0 +1,200 @@
+package credentialprovider
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/pem"
+	"slices"
+	"time"
+
+	"k8s.io/klog/v2"
+
+	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/schema"
+)
+
+// maxIssues bounds the cloud issues kept per cluster.
+const maxIssues = 20
+
+// Description is what is held for a cluster from its last DescribeCluster answers.
+type Description struct {
+	Endpoint string
+	CA       []byte       // the CA bundle, PEM
+	Cloud    *CloudStatus // nil when the provider does not describe clusters
+}
+
+// CloudStatus is the cloud's view of the cluster's control plane.
+type CloudStatus struct {
+	Phase      string // Ready, Updating, Degraded, Unavailable or Unknown
+	Version    string
+	Issues     []Issue
+	ObservedAt time.Time
+}
+
+type Issue struct{ Code, Message, Severity string }
+
+var phases = map[v1alpha1.Phase]string{
+	v1alpha1.Phase_PHASE_READY:       "Ready",
+	v1alpha1.Phase_PHASE_UPDATING:    "Updating",
+	v1alpha1.Phase_PHASE_DEGRADED:    "Degraded",
+	v1alpha1.Phase_PHASE_UNAVAILABLE: "Unavailable",
+}
+
+// answer is a checked DescribeCluster answer.
+type answer struct {
+	endpoint string
+	cas      [][]byte // one PEM certificate each
+	cloud    *CloudStatus
+}
+
+// description is the part of an entry that DescribeCluster refreshes. The endpoint and the concatenated bundle
+// are in the entry's access.
+type description struct {
+	bundle      []heldCA
+	cloud       *CloudStatus
+	describedAt time.Time
+	retryAt     time.Time // after a failed describe, no scheduled describe before this
+	backoff     time.Duration
+}
+
+type heldCA struct {
+	pem       []byte
+	firstSeen time.Time
+}
+
+// dueAt is when the scheduled describe is due.
+func (d description) dueAt(interval time.Duration) time.Time {
+	if at := d.describedAt.Add(interval); at.After(d.retryAt) {
+		return at
+	}
+	return d.retryAt
+}
+
+// described applies an answer. A CA the answer did not return stays for retention after the newest CA the answer
+// returned was first seen.
+func (e *entry) described(a answer, now time.Time, retention time.Duration) {
+	bundle := make([]heldCA, 0, len(a.cas)+len(e.desc.bundle))
+	var newest time.Time
+	for _, p := range a.cas {
+		c := heldCA{pem: p, firstSeen: now}
+		if i := slices.IndexFunc(e.desc.bundle, func(h heldCA) bool { return bytes.Equal(h.pem, p) }); i >= 0 {
+			c.firstSeen = e.desc.bundle[i].firstSeen
+		}
+		if c.firstSeen.After(newest) {
+			newest = c.firstSeen
+		}
+		bundle = append(bundle, c)
+	}
+	for _, h := range e.desc.bundle {
+		if now.Before(newest.Add(retention)) && !slices.ContainsFunc(bundle, func(c heldCA) bool { return bytes.Equal(c.pem, h.pem) }) {
+			bundle = append(bundle, h)
+		}
+	}
+	var ca []byte
+	for _, c := range bundle {
+		ca = append(ca, c.pem...)
+	}
+	e.desc = description{bundle: bundle, cloud: a.cloud, describedAt: now}
+	e.access.Endpoint, e.access.CA = a.endpoint, ca
+}
+
+// describeLater starts the scheduled describe, shared with the callers that find it due as well, and does not
+// wait for it.
+func (r *Resolver) describeLater(ctx context.Context, reg *registration, req Request, config []byte, s slot, key string, set settings) {
+	r.cache.group.DoChan(key+"/describe", func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callTimeout)
+		defer cancel()
+		// A round that ended just before this one may have described the cluster already.
+		if e, ok := r.cache.peek(s, key); ok && !r.now().Before(e.desc.dueAt(set.describe)) {
+			_, _ = r.redescribe(ctx, reg, req, config, s, key, set, set.describe/2)
+		}
+		return nil, nil
+	})
+}
+
+// redescribe asks DescribeCluster again and applies the answer, fetching the credential again when the endpoint
+// changed. A failed call or a refused answer changes nothing but the describe backoff. It reports whether the
+// endpoint or the CA bundle changed.
+func (r *Resolver) redescribe(ctx context.Context, reg *registration, req Request, config []byte, s slot, key string, set settings, maxAge time.Duration) (bool, *Error) {
+	old, ok := r.cache.peek(s, key)
+	if !ok {
+		return false, nil
+	}
+	a, e := r.describe(ctx, reg, req, config, maxAge)
+	moved := e == nil && a.endpoint != old.access.Endpoint
+	var c credential
+	if moved {
+		c, e = r.credential(ctx, reg, req, config, a.endpoint)
+	}
+	now := r.now()
+	if e != nil {
+		klog.ErrorS(nil, "Provider describe failed", "provider", req.Provider, "cluster", req.Cluster,
+			"reason", e.Reason, "code", e.code, "requestID", e.requestID)
+		r.cache.update(s, key, func(cur *entry) {
+			cur.desc.backoff = min(max(2*cur.desc.backoff, firstBackoff), maxBackoff)
+			cur.desc.retryAt = now.Add(cur.desc.backoff)
+		})
+		return false, e
+	}
+	changed := false
+	r.cache.update(s, key, func(cur *entry) {
+		if !moved && cur.access.Endpoint != a.endpoint {
+			return // another describe moved the cluster meanwhile; this answer has no credential for the old endpoint
+		}
+		endpoint, ca := cur.access.Endpoint, cur.access.CA
+		cur.described(a, now, set.retention)
+		if moved {
+			cur.setCredential(c, now)
+		}
+		changed = endpoint != cur.access.Endpoint || !bytes.Equal(ca, cur.access.CA)
+	})
+	return changed, nil
+}
+
+// Describe returns what is held for a cluster, without calling a provider.
+func (r *Resolver) Describe(req Request) (Description, bool) {
+	config, err := schema.Canonicalize(req.Config)
+	if err != nil {
+		return Description{}, false
+	}
+	e, ok := r.cache.peek(slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config))
+	if !ok {
+		return Description{}, false
+	}
+	d := Description{Endpoint: e.access.Endpoint, CA: bytes.Clone(e.access.CA)}
+	if e.desc.cloud != nil {
+		c := *e.desc.cloud
+		c.Issues = slices.Clone(c.Issues)
+		d.Cloud = &c
+	}
+	return d, true
+}
+
+// cloudStatus keeps at most maxIssues issues, with messages of at most maxProviderText characters, and leaves
+// out details_json.
+func cloudStatus(d *v1alpha1.ClusterDescription) *CloudStatus {
+	c := &CloudStatus{Phase: cmp.Or(phases[d.GetPhase()], "Unknown"), Version: d.GetVersion()}
+	if d.GetObservedAt() != nil {
+		c.ObservedAt = d.GetObservedAt().AsTime()
+	}
+	for _, i := range d.GetIssues()[:min(len(d.GetIssues()), maxIssues)] {
+		m := []rune(i.GetMessage())
+		c.Issues = append(c.Issues, Issue{Code: i.GetCode(), Message: string(m[:min(len(m), maxProviderText)]), Severity: i.GetSeverity()})
+	}
+	return c
+}
+
+// splitPEM returns each CERTIFICATE block of a PEM bundle on its own.
+func splitPEM(b []byte) [][]byte {
+	var out [][]byte
+	for {
+		var block *pem.Block
+		if block, b = pem.Decode(b); block == nil {
+			return out
+		}
+		if block.Type == "CERTIFICATE" {
+			out = append(out, pem.EncodeToMemory(block))
+		}
+	}
+}

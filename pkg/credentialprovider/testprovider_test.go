@@ -85,15 +85,17 @@ type testProvider struct {
 	ca       []byte
 	server   *grpc.Server
 
-	mu            sync.Mutex
-	describes     []*v1alpha1.DescribeClusterRequest
-	credentials   []*v1alpha1.CredentialRequest
-	describeErr   error
-	description   *v1alpha1.ClusterDescription
-	credentialErr error
-	credential    *v1alpha1.Credential
-	hold          chan struct{} // when set, GetCredential waits for it to close
-	entered       chan struct{} // receives once per GetCredential that reached the hold
+	mu              sync.Mutex
+	describes       []*v1alpha1.DescribeClusterRequest
+	credentials     []*v1alpha1.CredentialRequest
+	describeErr     error
+	description     *v1alpha1.ClusterDescription
+	credentialErr   error
+	credential      *v1alpha1.Credential
+	hold            chan struct{} // when set, GetCredential waits for it to close
+	entered         chan struct{} // receives once per GetCredential that reached the hold
+	describeHold    chan struct{} // when set, DescribeCluster waits for it to close
+	describeEntered chan struct{} // receives once per DescribeCluster that reached describeHold
 	// When refuseFirstConn is set, every call on the first connection seen answers UNAVAILABLE, as a provider
 	// pod that lost its Lease does while it keeps its connections open.
 	refuseFirstConn bool
@@ -155,8 +157,12 @@ func (p *testProvider) DescribeCluster(ctx context.Context, r *v1alpha1.Describe
 	}
 	p.mu.Lock()
 	p.describes = append(p.describes, r)
-	errOverride, desc := p.describeErr, p.description
+	errOverride, desc, hold, entered := p.describeErr, p.description, p.describeHold, p.describeEntered
 	p.mu.Unlock()
+	if hold != nil {
+		entered <- struct{}{}
+		<-hold
+	}
 	switch {
 	case errOverride != nil:
 		return nil, errOverride

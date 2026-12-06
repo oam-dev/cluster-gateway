@@ -70,8 +70,8 @@ func (a resolver) Resolve(ctx context.Context, req v1alpha1.ProviderRequest) (*v
 }
 
 func (a resolver) Endpoint(req v1alpha1.ProviderRequest) string {
-	endpoint, _ := a.r.Endpoint(toRequest(req))
-	return endpoint
+	d, _ := a.r.Describe(toRequest(req))
+	return d.Endpoint
 }
 
 func toRequest(req v1alpha1.ProviderRequest) credentialprovider.Request {

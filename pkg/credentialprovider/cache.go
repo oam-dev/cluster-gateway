@@ -35,15 +35,24 @@ type entry struct {
 	retryAt    time.Time     // after a failed refresh, no provider call before this
 	backoff    time.Duration // the last wait; zero after a success
 	lastError  *Error        // the last failed refresh
+	desc       description
 }
 
-// newEntry holds a credential fetched now. A zero expiry means the provider gave none.
-func newEntry(key string, a Access, expiry, now time.Time) entry {
-	life, staleUntil := defaultCredentialLife, now.Add(noExpiryStaleFor)
-	if !expiry.IsZero() {
-		life, staleUntil = min(expiry.Sub(now), maxCredentialLife), expiry.Add(-staleMargin)
+// credential is what GetCredential returned. A zero expiry means the provider gave none.
+type credential struct {
+	token     string
+	cert, key []byte
+	expiry    time.Time
+}
+
+// setCredential holds a credential fetched now and ends the refresh backoff.
+func (e *entry) setCredential(c credential, now time.Time) {
+	e.life, e.staleUntil = defaultCredentialLife, now.Add(noExpiryStaleFor)
+	if !c.expiry.IsZero() {
+		e.life, e.staleUntil = min(c.expiry.Sub(now), maxCredentialLife), c.expiry.Add(-staleMargin)
 	}
-	return entry{key: key, access: a, staleUntil: staleUntil, fetchedAt: now, life: life, lastUsed: now}
+	e.access.Token, e.access.ClientCertificate, e.access.ClientKey = c.token, c.cert, c.key
+	e.fetchedAt, e.retryAt, e.backoff, e.lastError = now, time.Time{}, 0, nil
 }
 
 // servable reports whether a stale entry may still be served: until staleMargin before its expiry, or for
@@ -104,6 +113,19 @@ func (c *cache) peek(s slot, key string) (entry, bool) {
 	if !ok || e.key != key {
 		return entry{}, false
 	}
+	return e, true
+}
+
+// update applies fn to the slot's entry, under the cache lock, if it still is the one for key.
+func (c *cache) update(s slot, key string, fn func(*entry)) (entry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[s]
+	if !ok || e.key != key {
+		return entry{}, false
+	}
+	fn(&e)
+	c.entries[s] = e
 	return e, true
 }
 

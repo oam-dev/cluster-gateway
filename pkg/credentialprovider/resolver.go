@@ -105,8 +105,13 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 
 	s, key, set := slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config), r.settings(req)
 	now := r.now()
-	if e, ok := r.cache.get(s, key, now); ok && now.Before(r.refreshAt(e, req, set)) {
-		return e.access.clone(), nil
+	if e, ok := r.cache.get(s, key, now); ok {
+		if !now.Before(e.desc.dueAt(set.describe)) {
+			r.describeLater(ctx, reg, req, config, s, key, set)
+		}
+		if now.Before(r.refreshAt(e, req, set)) {
+			return e.access.clone(), nil
+		}
 	}
 	v, err := shared(ctx, &r.cache.group, key, func(ctx context.Context) (any, error) {
 		a, e := r.load(ctx, reg, req, config, s, key, set)
@@ -157,16 +162,6 @@ func (r *Resolver) Close() error {
 	return r.clients.close()
 }
 
-// Endpoint returns the cached endpoint for a cluster without calling a provider.
-func (r *Resolver) Endpoint(req Request) (string, bool) {
-	config, err := schema.Canonicalize(req.Config)
-	if err != nil {
-		return "", false
-	}
-	e, ok := r.cache.peek(slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config))
-	return e.access.Endpoint, ok
-}
-
 // fieldErrors says how a config fails the schema, with the field paths and error types it names. The values
 // and details are left out: they quote the config.
 func fieldErrors(err error) string {
@@ -187,8 +182,8 @@ func fieldErrors(err error) string {
 	return "does not match the provider's schema: " + strings.Join(parts, ", ")
 }
 
-// load runs once per key at a time. A new entry starts from the cluster's endpoint and CA; a refresh asks
-// for the credential only and keeps them.
+// load runs once per key at a time. A new entry starts from the cluster's description; a refresh asks for the
+// credential only, for the endpoint held.
 func (r *Resolver) load(ctx context.Context, reg *registration, req Request, config []byte, s slot, key string, set settings) (Access, *Error) {
 	now := r.now()
 	old, ok := r.cache.peek(s, key)
@@ -199,7 +194,18 @@ func (r *Resolver) load(ctx context.Context, reg *registration, req Request, con
 		return serveStale(old, now)
 	}
 
-	a, expiry, e := r.fetch(ctx, reg, req, config, old.access, ok, set)
+	en, e := old, (*Error)(nil)
+	if !ok {
+		en = entry{key: key, lastUsed: now}
+		var a answer
+		if a, e = r.describe(ctx, reg, req, config, set.describe/2); e == nil {
+			en.described(a, now, set.retention)
+		}
+	}
+	var c credential
+	if e == nil {
+		c, e = r.credential(ctx, reg, req, config, en.access.Endpoint)
+	}
 	if e != nil {
 		// The message is left out: it carries text the provider chose.
 		klog.ErrorS(nil, "Provider credential load failed", "provider", req.Provider, "cluster", req.Cluster, "refresh", ok,
@@ -211,51 +217,56 @@ func (r *Resolver) load(ctx context.Context, reg *registration, req Request, con
 			r.cache.drop(s, key)
 			return Access{}, e
 		}
-		old.backoff = min(max(2*old.backoff, firstBackoff), maxBackoff)
-		old.retryAt, old.lastError = now.Add(old.backoff), e
-		r.cache.put(s, old)
-		return serveStale(old, now)
+		cur, held := r.cache.update(s, key, func(cur *entry) {
+			cur.backoff = min(max(2*cur.backoff, firstBackoff), maxBackoff)
+			cur.retryAt, cur.lastError = now.Add(cur.backoff), e
+		})
+		if !held {
+			return Access{}, e
+		}
+		return serveStale(cur, now)
 	}
-	r.cache.put(s, newEntry(key, a, expiry, now))
-	return a, nil
+	if !ok {
+		en.setCredential(c, now)
+		r.cache.put(s, en)
+		return en.access, nil
+	}
+	cur, held := r.cache.update(s, key, func(cur *entry) {
+		// A describe that moved the cluster meanwhile fetched the credential for the new endpoint itself.
+		if cur.access.Endpoint == old.access.Endpoint {
+			cur.setCredential(c, now)
+		}
+	})
+	if !held {
+		en.setCredential(c, now)
+		return en.access, nil
+	}
+	return cur.access, nil
 }
 
-// fetch gets a credential, and first the endpoint and CA when there is no cached entry. The expiry is zero
-// when the provider gave none; a credential that is already expired is ProviderUnavailable.
-func (r *Resolver) fetch(ctx context.Context, reg *registration, req Request, config []byte, old Access, cached bool, set settings) (Access, time.Time, *Error) {
-	a := Access{Endpoint: old.Endpoint, CA: old.CA}
-	if !cached {
-		var e *Error
-		if a.Endpoint, a.CA, e = r.describe(ctx, reg, req, config, set.describe/2); e != nil {
-			return Access{}, time.Time{}, e
-		}
-		if err := CheckEndpoint(a.Endpoint, a.CA); err != nil {
-			return Access{}, time.Time{}, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "cluster " + req.Cluster + ": " + err.Error()}
-		}
-	}
-
+// credential gets a credential for endpoint. A credential that is already expired is ProviderUnavailable.
+func (r *Resolver) credential(ctx context.Context, reg *registration, req Request, config []byte, endpoint string) (credential, *Error) {
 	id := newRequestID()
-	cred, e := r.getCredential(ctx, reg, req, config, a.Endpoint, id)
+	cred, e := r.getCredential(ctx, reg, req, config, endpoint, id)
 	if e != nil {
-		return Access{}, time.Time{}, e
+		return credential{}, e
 	}
-	var expiry time.Time
+	c := credential{
+		token: cred.GetToken(), cert: cred.GetClientCertificate().GetCertPem(), key: cred.GetClientCertificate().GetKeyPem(),
+	}
 	if cred.GetExpiration() != nil {
-		if expiry = cred.GetExpiration().AsTime(); !expiry.After(r.now()) {
-			return Access{}, time.Time{}, &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider, requestID: id,
-				Message: "GetCredential: the credential for cluster " + req.Cluster + " expired at " + expiry.UTC().Format(time.RFC3339)}
+		if c.expiry = cred.GetExpiration().AsTime(); !c.expiry.After(r.now()) {
+			return credential{}, &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider, requestID: id,
+				Message: "GetCredential: the credential for cluster " + req.Cluster + " expired at " + c.expiry.UTC().Format(time.RFC3339)}
 		}
 	}
-	a.Token = cred.GetToken()
-	a.ClientCertificate = cred.GetClientCertificate().GetCertPem()
-	a.ClientKey = cred.GetClientCertificate().GetKeyPem()
-	isToken := a.Token != "" && len(a.ClientCertificate) == 0 && len(a.ClientKey) == 0
-	isPair := a.Token == "" && len(a.ClientCertificate) > 0 && len(a.ClientKey) > 0
+	isToken := c.token != "" && len(c.cert) == 0 && len(c.key) == 0
+	isPair := c.token == "" && len(c.cert) > 0 && len(c.key) > 0
 	if !isToken && !isPair {
-		return Access{}, time.Time{}, &Error{Reason: ReasonProviderIncompatible, Provider: req.Provider, requestID: id,
+		return credential{}, &Error{Reason: ReasonProviderIncompatible, Provider: req.Provider, requestID: id,
 			Message: "GetCredential: the credential for cluster " + req.Cluster + " is neither a token nor a complete certificate and key"}
 	}
-	return a, expiry, nil
+	return c, nil
 }
 
 // refreshAt is when the credential is refreshed: at the token refresh interval in effect or at 80% of its life,
@@ -277,13 +288,25 @@ func serveStale(e entry, now time.Time) (Access, *Error) {
 	return Access{}, e.lastError
 }
 
-// describe returns the cluster's endpoint and CA from DescribeCluster, or from the config keys endpoint and
+// describe returns the cluster's checked description from DescribeCluster, or from the config keys endpoint and
 // caData when the provider does not describe clusters.
-func (r *Resolver) describe(ctx context.Context, reg *registration, req Request, config []byte, maxAge time.Duration) (string, []byte, *Error) {
+func (r *Resolver) describe(ctx context.Context, reg *registration, req Request, config []byte, maxAge time.Duration) (answer, *Error) {
+	a, ca, e := r.ask(ctx, reg, req, config, maxAge)
+	if e != nil {
+		return answer{}, e
+	}
+	if err := CheckEndpoint(a.endpoint, ca); err != nil {
+		return answer{}, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "cluster " + req.Cluster + ": " + err.Error()}
+	}
+	a.cas = splitPEM(ca)
+	return a, nil
+}
+
+func (r *Resolver) ask(ctx context.Context, reg *registration, req Request, config []byte, maxAge time.Duration) (answer, []byte, *Error) {
 	if reg.describe {
 		cc, cctx, cancel, e := r.connect(ctx, reg, req.Provider)
 		if e != nil {
-			return "", nil, e
+			return answer{}, nil, e
 		}
 		defer cancel()
 		id := newRequestID()
@@ -291,10 +314,10 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 			Cluster: req.Cluster, ConfigJson: config, RequestId: id, MaxAge: durationpb.New(maxAge),
 		})
 		if err == nil {
-			return d.GetEndpoint(), d.GetCaPem(), nil
+			return answer{endpoint: d.GetEndpoint(), cloud: cloudStatus(d)}, d.GetCaPem(), nil
 		}
 		if status.Code(err) != codes.Unimplemented {
-			return "", nil, r.callError(req.Provider, "DescribeCluster", id, cc, err)
+			return answer{}, nil, r.callError(req.Provider, "DescribeCluster", id, cc, err)
 		}
 	}
 	var c struct {
@@ -302,14 +325,14 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 		CAData   string `json:"caData"` // base64, as in a kubeconfig
 	}
 	if json.Unmarshal(config, &c) != nil || c.Endpoint == "" || c.CAData == "" {
-		return "", nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider,
+		return answer{}, nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider,
 			Message: "the provider does not describe clusters and provider-config of cluster " + req.Cluster + " has no valid endpoint and caData"}
 	}
 	ca, err := base64.StdEncoding.DecodeString(c.CAData)
 	if err != nil {
-		return "", nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "provider-config of cluster " + req.Cluster + ": caData is not base64"}
+		return answer{}, nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "provider-config of cluster " + req.Cluster + ": caData is not base64"}
 	}
-	return c.Endpoint, ca, nil
+	return answer{endpoint: c.Endpoint}, ca, nil
 }
 
 func (r *Resolver) getCredential(ctx context.Context, reg *registration, req Request, config []byte, endpoint, requestID string) (*v1alpha1.Credential, *Error) {

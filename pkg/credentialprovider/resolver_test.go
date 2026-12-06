@@ -70,6 +70,8 @@ var _ = Describe("Resolver", func() {
 			Client:   client,
 			Identity: func() (string, string, error) { return "vela-system", "cluster-gateway", nil },
 			Now:      clk.Now,
+			// The describe schedule has its own specs; here it stays out of the call counts.
+			Defaults: Settings{DescribeInterval: 24 * time.Hour},
 		})
 	})
 
@@ -131,7 +133,7 @@ var _ = Describe("Resolver", func() {
 		Expect(d[0].GetRequestId()).NotTo(BeEmpty())
 		Expect(c[0].GetRequestId()).NotTo(Equal(d[0].GetRequestId()))
 		Expect(d[0].GetMaxAge()).NotTo(BeNil())
-		Expect(d[0].GetMaxAge().AsDuration()).To(Equal(150 * time.Second))
+		Expect(d[0].GetMaxAge().AsDuration()).To(Equal(12 * time.Hour))
 	})
 
 	It("passes a client certificate credential through", func() {
@@ -160,7 +162,7 @@ var _ = Describe("Resolver", func() {
 			e := expectError(err, ReasonProviderIncompatible)
 			Expect(strings.Contains(err.Error(), "PRIVATE-KEY-MATERIAL")).To(BeFalse(), "the error holds the client key")
 			Expect(e.Message).To(ContainSubstring("GetCredential"))
-			_, cached := resolver.Endpoint(request())
+			_, cached := resolver.Describe(request())
 			Expect(cached).To(BeFalse())
 		},
 		Entry("no value", &v1alpha1.Credential{}),
@@ -211,7 +213,7 @@ var _ = Describe("Resolver", func() {
 
 			resolveError(request(), reason)
 			expectCalls(1, 1)
-			_, cached := resolver.Endpoint(request())
+			_, cached := resolver.Describe(request())
 			Expect(cached).To(Equal(!dropped), "the entry is still cached")
 		},
 		Entry("when the gate is turned off", func() { enabled.Store(false) }, ReasonFeatureDisabled, true),
@@ -325,9 +327,9 @@ var _ = Describe("Resolver", func() {
 
 		mustResolve(requestFor(`{"clusterName":"spoke","region":"b"}`))
 
-		_, cached := resolver.Endpoint(before)
+		_, cached := resolver.Describe(before)
 		Expect(cached).To(BeFalse(), "the entry of the old config is still cached")
-		_, cached = resolver.Endpoint(other)
+		_, cached = resolver.Describe(other)
 		Expect(cached).To(BeTrue(), "another cluster's entry was evicted")
 		mustResolve(before)
 		expectCalls(4, 4)
@@ -847,29 +849,29 @@ var _ = Describe("Resolver", func() {
 			resolver.tokens.mu.Lock()
 			Expect(resolver.tokens.tokens).NotTo(HaveKey(testProviderName))
 			resolver.tokens.mu.Unlock()
-			_, cached := resolver.Endpoint(request())
+			_, cached := resolver.Describe(request())
 			Expect(cached).To(BeFalse())
 		})
 	})
 
-	It("removes an entry idle for 30 minutes, and Endpoint reads the cache only", func() {
+	It("removes an entry idle for 30 minutes, and Describe reads the cache only", func() {
 		other := Request{Cluster: "other", Provider: testProviderName, Config: []byte(`{"clusterName":"other"}`)}
-		_, ok := resolver.Endpoint(request())
+		_, ok := resolver.Describe(request())
 		Expect(ok).To(BeFalse())
 
 		mustResolve(request())
-		endpoint, ok := resolver.Endpoint(request())
+		d, ok := resolver.Describe(request())
 		Expect(ok).To(BeTrue())
-		Expect(endpoint).To(Equal(fakeEndpoint))
+		Expect(d.Endpoint).To(Equal(fakeEndpoint))
 
 		clk.Step(29 * time.Minute)
 		mustResolve(other)
-		_, ok = resolver.Endpoint(request())
+		_, ok = resolver.Describe(request())
 		Expect(ok).To(BeTrue())
 
 		clk.Step(time.Minute)
 		mustResolve(other)
-		_, ok = resolver.Endpoint(request())
+		_, ok = resolver.Describe(request())
 		Expect(ok).To(BeFalse())
 		expectCalls(2, 2)
 	})
