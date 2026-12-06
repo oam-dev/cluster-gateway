@@ -21,3 +21,13 @@ featureGate:
   secretCache: false
   # Serve the Provider credential type; also grants the token request RBAC it needs
   clusterCredentialProviders: false
+
+# Hub defaults for Provider clusters, as Go durations. Unset values leave the gateway's
+# built-in defaults; the annotations on a cluster Secret override them per cluster.
+clusterCredentialProviders:
+  # Renews a credential at this interval, at most at 80% of its life (built-in: 80% of its life)
+  tokenRefreshInterval:
+  # Asks the provider again for the endpoint, the CA and the cloud status, at least 30s (built-in: 5m)
+  describeInterval:
+  # Keeps trusting a CA the provider stopped returning for this long; 0 drops it at once (built-in: 168h)
+  caRetention:

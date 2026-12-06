@@ -41,6 +41,17 @@ spec:
             {{ end }}
             {{ end }}
             - --feature-gates={{ if .Values.featureGate.healthiness }}HealthinessCheck=true,{{ end }}{{ if .Values.featureGate.secretCache }}SecretCache=true,{{ end }}{{ if .Values.featureGate.clusterCredentialProviders }}ClusterCredentialProviders=true,{{ end }}
+            {{- with .Values.clusterCredentialProviders }}
+            {{- if or .tokenRefreshInterval (eq (toString .tokenRefreshInterval) "0") }}
+            - --token-refresh-interval={{ .tokenRefreshInterval }}
+            {{- end }}
+            {{- if or .describeInterval (eq (toString .describeInterval) "0") }}
+            - --describe-interval={{ .describeInterval }}
+            {{- end }}
+            {{- if or .caRetention (eq (toString .caRetention) "0") }}
+            - --ca-retention={{ .caRetention }}
+            {{- end }}
+            {{- end }}
             # TODO: certificate rotation, otherwise the self-signed will expire in 1 year
           {{ if .Values.ocmIntegration.clusterProxy.enabled }}
           volumeMounts:
