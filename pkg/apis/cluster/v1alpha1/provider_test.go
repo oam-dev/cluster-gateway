@@ -227,6 +227,18 @@ var _ = Describe("Provider credential type", func() {
 			Expect(resolver.peeked()).To(ContainElement(ProviderRequest{Cluster: providerCluster, Provider: providerName, Config: []byte(providerConfig)}))
 		})
 
+		It("show a Provider cluster labelled with the ClusterProxy endpoint type with the type only", func() {
+			useClusterSecret(providerClusterSecret(ClusterEndpointTypeClusterProxy, map[string][]byte{
+				"provider":        []byte(providerName),
+				"provider-config": []byte(providerConfig),
+			}))
+
+			for _, gw := range readAll() {
+				expectTypeOnly(gw, "")
+			}
+			Expect(resolver.resolved()).To(BeEmpty())
+		})
+
 		It("show no endpoint before a resolver is installed", func() {
 			SetProviderResolver(nil)
 
@@ -263,6 +275,20 @@ var _ = Describe("Provider credential type", func() {
 				Type: CredentialTypeProvider,
 				X509: &X509{Certificate: []byte("cert-pem"), PrivateKey: []byte("key-pem")},
 			}))
+		})
+
+		It("trims a trailing newline from the provider and its config, as a Secret made from files has", func() {
+			useClusterSecret(providerClusterSecret(ClusterEndpointTypeConst, map[string][]byte{
+				"provider":        []byte(providerName + "\n"),
+				"provider-config": []byte(providerConfig + "\n"),
+			}))
+
+			_, err := storage.getWithCredential(caller, providerCluster)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resolver.resolved()).To(Equal([]ProviderRequest{{
+				Cluster: providerCluster, Provider: providerName, Config: []byte(providerConfig), TriggeredBy: "alice",
+			}}))
 		})
 
 		It("ignores an endpoint in the Secret and never sets Insecure", func() {

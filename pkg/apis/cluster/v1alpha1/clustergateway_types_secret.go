@@ -1,6 +1,7 @@
 package v1alpha1
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -281,9 +282,10 @@ func convert(ctx context.Context, caData []byte, apiServerEndpoint string, insec
 // credential provider, never from the Secret or a ManagedCluster, and the endpoint is never insecure. With
 // withCredential false no provider is called: the endpoint is shown only when the resolver already holds it.
 func convertProvider(ctx context.Context, secret *v1.Secret, withCredential bool) (*ClusterGateway, error) {
-	req := ProviderRequest{Cluster: secret.Name, Provider: string(secret.Data["provider"]), Config: secret.Data["provider-config"]}
-	if ClusterEndpointType(secret.Labels[common.LabelKeyClusterEndpointType]) == ClusterEndpointTypeClusterProxy {
-		return nil, providerStatus("ConfigInvalid", "cluster "+secret.Name+": the endpoint type ClusterProxy is not supported with the credential type Provider", 0)
+	req := ProviderRequest{
+		Cluster:  secret.Name,
+		Provider: strings.TrimSuffix(string(secret.Data["provider"]), "\n"),
+		Config:   bytes.TrimSuffix(secret.Data["provider-config"], []byte("\n")),
 	}
 	resolver := getProviderResolver()
 	endpoint := &ClusterEndpointConst{}
@@ -293,6 +295,8 @@ func convertProvider(ctx context.Context, secret *v1.Secret, withCredential bool
 		if resolver != nil {
 			endpoint.Address = resolver.Endpoint(req)
 		}
+	case ClusterEndpointType(secret.Labels[common.LabelKeyClusterEndpointType]) == ClusterEndpointTypeClusterProxy:
+		return nil, providerStatus("ConfigInvalid", "cluster "+secret.Name+": the endpoint type ClusterProxy is not supported with the credential type Provider", 0)
 	case req.Provider == "":
 		return nil, providerStatus("ConfigInvalid", "cluster "+secret.Name+": missing secret data key: provider", 0)
 	case resolver == nil:
