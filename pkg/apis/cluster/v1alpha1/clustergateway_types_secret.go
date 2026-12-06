@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -355,7 +356,11 @@ func providerRequest(secret *v1.Secret) ProviderRequest {
 }
 
 // loggedAnnotations holds the annotation values already logged as unparsable, so each is logged once per cluster.
-var loggedAnnotations sync.Map
+// Past 1024 values it is emptied.
+var (
+	loggedAnnotations     sync.Map
+	loggedAnnotationCount atomic.Int64
+)
 
 // annotationDuration reads a duration annotation of a cluster Secret. A value that does not parse is ignored, with
 // one log line per cluster and value. A negative value is passed on: the resolver ignores and logs it.
@@ -367,6 +372,10 @@ func annotationDuration(secret *v1.Secret, key string) (time.Duration, bool) {
 	d, err := time.ParseDuration(v)
 	if err != nil {
 		if _, logged := loggedAnnotations.LoadOrStore(secret.Name+"\x00"+key+"\x00"+v, true); !logged {
+			if loggedAnnotationCount.Add(1) > 1024 {
+				loggedAnnotations.Clear()
+				loggedAnnotationCount.Store(0)
+			}
 			klog.InfoS("Ignoring an annotation that is not a Go duration; the hub default applies", "cluster", secret.Name, "annotation", key, "value", v)
 		}
 		return 0, false

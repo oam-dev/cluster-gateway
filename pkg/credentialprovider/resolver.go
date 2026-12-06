@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -51,14 +52,15 @@ type Access struct {
 
 // Resolver resolves the access to a Provider cluster. It is safe for concurrent use.
 type Resolver struct {
-	enabled  func() bool
-	registry *registry
-	tokens   *tokenSource
-	clients  *clients
-	cache    *cache
-	now      func() time.Time
-	defaults Settings
-	logged   sync.Map // the settings logged once
+	enabled     func() bool
+	registry    *registry
+	tokens      *tokenSource
+	clients     *clients
+	cache       *cache
+	now         func() time.Time
+	defaults    Settings
+	logged      sync.Map // the settings logged once
+	loggedCount atomic.Int64
 }
 
 func New(o Options) *Resolver {

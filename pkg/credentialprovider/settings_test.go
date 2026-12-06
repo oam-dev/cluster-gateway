@@ -95,6 +95,15 @@ func duration(d time.Duration) *time.Duration { return &d }
 
 var _ = Describe("Resolver settings", func() {
 	f := newScheduleFixture()
+
+	It("forgets what it logged once it has logged more than 1024 settings", func() {
+		for v := range time.Duration(1025) {
+			f.resolver.logOnce("spoke", "CA retention", v+1, "Ignoring a negative setting")
+		}
+		f.resolver.logOnce("spoke", "CA retention", 1, "Ignoring a negative setting")
+
+		Expect(f.logLines("Ignoring a negative setting", `value="1ns"`)).To(Equal(2))
+	})
 	// eighty is 80% of the fake provider's 14 minute credential life.
 	const eighty = 14 * time.Minute * 8 / 10
 

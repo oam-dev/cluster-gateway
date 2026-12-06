@@ -54,9 +54,16 @@ func (r *Resolver) requested(cluster, name string, v, fallback time.Duration) ti
 	return cmp.Or(v, fallback)
 }
 
+// maxLogged bounds what logOnce remembers: past it, everything is forgotten and logged once more.
+const maxLogged = 1024
+
 // logOnce logs msg once per cluster, setting and value.
 func (r *Resolver) logOnce(cluster, setting string, v time.Duration, msg string) {
 	if _, seen := r.logged.LoadOrStore(cluster+"\x00"+setting+"\x00"+v.String(), struct{}{}); !seen {
+		if r.loggedCount.Add(1) > maxLogged {
+			r.logged.Clear()
+			r.loggedCount.Store(0)
+		}
 		klog.InfoS(msg, "cluster", cluster, "setting", setting, "value", v)
 	}
 }
