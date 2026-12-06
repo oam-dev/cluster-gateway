@@ -244,6 +244,22 @@ var _ = Describe("Resolver", func() {
 		Entry("one that is not JSON", `clusterName: spoke`),
 	)
 
+	DescribeTable("names the failing fields of a config the schema refuses, and their error types, without their values",
+		func(config string, fields []string, value string) {
+			e := resolveError(requestFor(config), ReasonConfigInvalid)
+
+			for _, f := range fields {
+				Expect(e.Message).To(ContainSubstring(f))
+			}
+			Expect(e.Message).To(MatchRegexp(`: (Invalid value|Forbidden|Required value|Unsupported value|Too long|Not found)`))
+			Expect(e.Message).NotTo(ContainSubstring(value))
+		},
+		Entry("an empty value", `{"clusterName":""}`, []string{"config.clusterName"}, `""`),
+		Entry("a value of the wrong type", `{"clusterName":12345678901}`, []string{"config.clusterName"}, "12345678901"),
+		Entry("an unknown key (named only in the detail, which is left out)", `{"clusterName":"spoke","role":"admin-s3cr3t"}`, []string{"schema: config: Invalid value"}, "role"),
+		Entry("two failing keys", `{"clusterName":"","region":["eu-s3cr3t"]}`, []string{"config.clusterName", "config.region"}, "eu-s3cr3t"),
+	)
+
 	It("serves the cache until 80% of the credential's life, then refreshes the credential only", func() {
 		first := mustResolve(request())
 
@@ -338,6 +354,16 @@ var _ = Describe("Resolver", func() {
 				prov.set(func() { prov.describeErr = status.Error(codes.Unimplemented, "provider does not describe clusters") })
 			}),
 		)
+
+		It("refuses a caData that is not base64, without quoting it", func() {
+			writeRegistration(client, "2", prov.addr, prov.ca, "credential")
+
+			e := resolveError(requestFor(`{"clusterName":"spoke","endpoint":"https://10.0.0.5:6443","caData":"not*base64*s3cr3t"}`), ReasonConfigInvalid)
+
+			Expect(e.Message).To(ContainSubstring("caData is not base64"))
+			Expect(e.Message).NotTo(ContainSubstring("s3cr3t"))
+			expectCalls(0, 0)
+		})
 
 		It("refuses with ConfigInvalid when they are absent", func() {
 			writeRegistration(client, "2", prov.addr, prov.ca, "credential")

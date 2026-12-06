@@ -3,13 +3,17 @@ package credentialprovider
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
@@ -81,9 +85,9 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 	if err != nil {
 		return nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "provider-config of cluster " + req.Cluster + " is not JSON"}
 	}
-	// The validation message is left out: it quotes config values.
-	if reg.validator.Validate(config) != nil {
-		return nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "provider-config of cluster " + req.Cluster + " does not match the provider's schema"}
+	if err := reg.validator.Validate(config); err != nil {
+		return nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider,
+			Message: "provider-config of cluster " + req.Cluster + " does not match the provider's schema: " + fieldErrors(err)}
 	}
 
 	key := cacheKey(req.Provider, req.Cluster, config)
@@ -122,6 +126,23 @@ func (r *Resolver) Endpoint(req Request) (string, bool) {
 	}
 	e, ok := r.cache.peek(cacheKey(req.Provider, req.Cluster, config))
 	return e.access.Endpoint, ok
+}
+
+// fieldErrors lists the field paths and error types of a schema error. The values and details are left out:
+// they quote the config.
+func fieldErrors(err error) string {
+	var agg utilerrors.Aggregate
+	if !errors.As(err, &agg) {
+		return "the config is not a JSON object"
+	}
+	parts := make([]string, 0, len(agg.Errors()))
+	for _, err := range agg.Errors() {
+		var fe *field.Error
+		if errors.As(err, &fe) {
+			parts = append(parts, fe.Field+": "+fe.Type.String())
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 // load runs once per key at a time. A new entry starts from the cluster's endpoint and CA; a refresh asks
@@ -217,13 +238,17 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 	}
 	var c struct {
 		Endpoint string `json:"endpoint"`
-		CAData   []byte `json:"caData"` // base64, as in a kubeconfig
+		CAData   string `json:"caData"` // base64, as in a kubeconfig
 	}
-	if json.Unmarshal(config, &c) != nil || c.Endpoint == "" || len(c.CAData) == 0 {
+	if json.Unmarshal(config, &c) != nil || c.Endpoint == "" || c.CAData == "" {
 		return "", nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider,
 			Message: "the provider does not describe clusters and provider-config of cluster " + req.Cluster + " has no valid endpoint and caData"}
 	}
-	return c.Endpoint, c.CAData, nil
+	ca, err := base64.StdEncoding.DecodeString(c.CAData)
+	if err != nil {
+		return "", nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "provider-config of cluster " + req.Cluster + ": caData is not base64"}
+	}
+	return c.Endpoint, ca, nil
 }
 
 func (r *Resolver) getCredential(ctx context.Context, reg *registration, req Request, config []byte, endpoint string) (*v1alpha1.Credential, *Error) {
