@@ -23,6 +23,10 @@ all: manager
 test: generate generate-openapi fmt vet manifests
 	go test ./pkg/... -coverprofile cover.out
 
+# Run the chart specs, which render the chart with helm
+test-chart:
+	go test ./test/chart/...
+
 # Build manager binary
 manager: generate generate-openapi fmt vet
 	go build -o bin/manager ./cmd/apiserver/main.go
