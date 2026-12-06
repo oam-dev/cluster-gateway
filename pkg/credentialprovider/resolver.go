@@ -1,0 +1,243 @@
+package credentialprovider
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"k8s.io/client-go/kubernetes"
+
+	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/schema"
+)
+
+type Options struct {
+	Enabled  func() bool          // the ClusterCredentialProviders gate
+	Secrets  SecretLister         // registration Secrets
+	Client   kubernetes.Interface // TokenRequest
+	Identity Identity
+	Now      func() time.Time // nil means time.Now
+}
+
+type Request struct {
+	Cluster     string // cluster name
+	Provider    string // Secret key "provider"
+	Config      []byte // Secret key "provider-config"
+	TriggeredBy string // user of the proxied request, audit only
+}
+
+type Access struct {
+	Endpoint          string // https URL
+	CA                []byte // PEM, never empty
+	Token             string // set for a bearer token
+	ClientCertificate []byte // set with ClientKey for a certificate pair
+	ClientKey         []byte
+}
+
+// Resolver resolves the access to a Provider cluster. It is safe for concurrent use.
+type Resolver struct {
+	enabled  func() bool
+	registry *registry
+	tokens   *tokenSource
+	clients  *clients
+	cache    *cache
+	now      func() time.Time
+}
+
+func New(o Options) *Resolver {
+	now := o.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Resolver{
+		enabled:  o.Enabled,
+		registry: newRegistry(o.Secrets),
+		tokens:   newTokenSource(o.Client, o.Identity, now),
+		clients:  newClients(),
+		cache:    newCache(),
+		now:      now,
+	}
+}
+
+// Resolve checks the gate, the registration and the config on every call, then serves the cache or calls
+// the provider. The error is always *Error.
+func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
+	if !r.enabled() {
+		return nil, &Error{Reason: ReasonFeatureDisabled, Provider: req.Provider, Message: "the feature gate ClusterCredentialProviders is off"}
+	}
+	reg, err := r.registry.lookup(ctx, req.Provider)
+	if err != nil {
+		return nil, err
+	}
+	config, err := schema.Canonicalize(req.Config)
+	if err != nil {
+		return nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "provider-config of cluster " + req.Cluster + " is not JSON"}
+	}
+	// The validation message is left out: it quotes config values.
+	if reg.validator.Validate(config) != nil {
+		return nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "provider-config of cluster " + req.Cluster + " does not match the provider's schema"}
+	}
+
+	key := cacheKey(req.Provider, req.Cluster, config)
+	now := r.now()
+	if e, ok := r.cache.get(key, now); ok && now.Before(e.refreshAt) {
+		return &e.access, nil
+	}
+	v, err := shared(ctx, &r.cache.group, key, func(ctx context.Context) (any, error) {
+		a, e := r.load(ctx, reg, req, config, key)
+		if e != nil {
+			return nil, e
+		}
+		return a, nil
+	})
+	var e *Error
+	switch {
+	case errors.As(err, &e):
+		return nil, e
+	case err != nil:
+		return nil, &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider, Message: "the request ended before the provider answered: " + err.Error()}
+	}
+	a := v.(Access)
+	return &a, nil
+}
+
+// Endpoint returns the cached endpoint for a cluster without calling a provider.
+func (r *Resolver) Endpoint(req Request) (string, bool) {
+	config, err := schema.Canonicalize(req.Config)
+	if err != nil {
+		return "", false
+	}
+	e, ok := r.cache.peek(cacheKey(req.Provider, req.Cluster, config))
+	return e.access.Endpoint, ok
+}
+
+// load runs once per key at a time. A new entry starts from the cluster's endpoint and CA; a refresh asks
+// for the credential only and keeps them.
+func (r *Resolver) load(ctx context.Context, reg *registration, req Request, config []byte, key string) (Access, *Error) {
+	now := r.now()
+	old, ok := r.cache.peek(key)
+	switch {
+	case ok && now.Before(old.refreshAt):
+		return old.access, nil // refreshed by the round that ended just before this one
+	case ok && now.Before(old.retryAt):
+		return serveStale(old, now)
+	}
+
+	a := Access{Endpoint: old.access.Endpoint, CA: old.access.CA}
+	if !ok {
+		var e *Error
+		if a.Endpoint, a.CA, e = r.describe(ctx, reg, req, config); e != nil {
+			return Access{}, e
+		}
+		if err := CheckEndpoint(a.Endpoint, a.CA); err != nil {
+			return Access{}, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider, Message: "cluster " + req.Cluster + ": " + err.Error()}
+		}
+	}
+
+	cred, e := r.getCredential(ctx, reg, req, config, a.Endpoint)
+	if e != nil {
+		if !ok {
+			return Access{}, e
+		}
+		if e.Reason != ReasonProviderUnavailable {
+			r.cache.drop(key)
+			return Access{}, e
+		}
+		old.backoff = min(max(2*old.backoff, firstBackoff), maxBackoff)
+		old.retryAt, old.lastError = now.Add(old.backoff), e
+		r.cache.put(key, old)
+		return serveStale(old, now)
+	}
+	a.Token = cred.GetToken()
+	a.ClientCertificate = cred.GetClientCertificate().GetCertPem()
+	a.ClientKey = cred.GetClientCertificate().GetKeyPem()
+	var expiry time.Time
+	if cred.GetExpiration() != nil {
+		expiry = cred.GetExpiration().AsTime()
+	}
+	r.cache.put(key, newEntry(a, expiry, now))
+	return a, nil
+}
+
+func serveStale(e entry, now time.Time) (Access, *Error) {
+	if e.servable(now) {
+		return e.access, nil
+	}
+	return Access{}, e.lastError
+}
+
+// describe returns the cluster's endpoint and CA from DescribeCluster, or from the config keys endpoint and
+// caData when the provider does not describe clusters.
+func (r *Resolver) describe(ctx context.Context, reg *registration, req Request, config []byte) (string, []byte, *Error) {
+	if reg.describe {
+		c, cctx, cancel, e := r.connect(ctx, reg, req.Provider)
+		if e != nil {
+			return "", nil, e
+		}
+		defer cancel()
+		d, err := c.DescribeCluster(cctx, &v1alpha1.DescribeClusterRequest{Cluster: req.Cluster, ConfigJson: config, RequestId: newRequestID()})
+		if err == nil {
+			return d.GetEndpoint(), d.GetCaPem(), nil
+		}
+		if status.Code(err) != codes.Unimplemented {
+			return "", nil, callError(req.Provider, "DescribeCluster", err)
+		}
+	}
+	var c struct {
+		Endpoint string `json:"endpoint"`
+		CAData   []byte `json:"caData"` // base64, as in a kubeconfig
+	}
+	if json.Unmarshal(config, &c) != nil || c.Endpoint == "" || len(c.CAData) == 0 {
+		return "", nil, &Error{Reason: ReasonConfigInvalid, Provider: req.Provider,
+			Message: "the provider does not describe clusters and provider-config of cluster " + req.Cluster + " has no valid endpoint and caData"}
+	}
+	return c.Endpoint, c.CAData, nil
+}
+
+func (r *Resolver) getCredential(ctx context.Context, reg *registration, req Request, config []byte, endpoint string) (*v1alpha1.Credential, *Error) {
+	c, cctx, cancel, e := r.connect(ctx, reg, req.Provider)
+	if e != nil {
+		return nil, e
+	}
+	defer cancel()
+	cred, err := c.GetCredential(cctx, &v1alpha1.CredentialRequest{
+		Cluster: req.Cluster, ConfigJson: config, Endpoint: endpoint, RequestId: newRequestID(), TriggeredBy: req.TriggeredBy,
+	})
+	if err != nil {
+		return nil, callError(req.Provider, "GetCredential", err)
+	}
+	return cred, nil
+}
+
+// connect returns the provider's client and a call context that carries the gateway's token.
+func (r *Resolver) connect(ctx context.Context, reg *registration, provider string) (v1alpha1.CredentialProviderClient, context.Context, context.CancelFunc, *Error) {
+	c, e := r.clients.get(provider, reg)
+	if e != nil {
+		return nil, nil, nil, e
+	}
+	token, err := r.tokens.token(ctx, provider)
+	if err != nil {
+		return nil, nil, nil, &Error{Reason: ReasonProviderUnavailable, Provider: provider, Message: "request a token: " + err.Error()}
+	}
+	cctx, cancel := callContext(ctx, token)
+	return c, cctx, cancel, nil
+}
+
+// callError maps a gRPC error to the reason the design's error table names.
+func callError(provider, method string, err error) *Error {
+	st := status.Convert(err)
+	reason := ReasonProviderUnavailable
+	switch st.Code() {
+	case codes.PermissionDenied:
+		reason = ReasonAccessDenied
+	case codes.InvalidArgument:
+		reason = ReasonConfigInvalid
+	case codes.Unimplemented:
+		reason = ReasonProviderIncompatible
+	}
+	return &Error{Reason: reason, Provider: provider, Message: fmt.Sprintf("%s: %s: %s", method, st.Code(), st.Message())}
+}

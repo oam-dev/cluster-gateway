@@ -97,11 +97,13 @@ var _ = Describe("DialContext", func() {
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(listener.Close)
 		accepted = make(chan net.Conn, 1)
+		// Locals: the goroutine can outlive the spec, and the next BeforeEach reassigns the variables.
+		l, ch := listener, accepted
 		go func() {
 			defer GinkgoRecover()
-			conn, err := listener.Accept()
+			conn, err := l.Accept()
 			if err == nil {
-				accepted <- conn
+				ch <- conn
 			}
 		}()
 

@@ -78,17 +78,27 @@ func newTokenSource(client kubernetes.Interface, identity Identity, now func() t
 }
 
 func (t *tokenSource) token(ctx context.Context, provider string) (string, error) {
-	t.mu.Lock()
-	cached, ok := t.tokens[provider]
-	t.mu.Unlock()
-	if ok && t.now().Before(cached.refreshAt) {
-		return cached.value, nil
+	if tok, ok := t.cached(provider); ok {
+		return tok, nil
 	}
-	v, err, _ := t.group.Do(provider, func() (any, error) { return t.request(ctx, provider) })
+	v, err := shared(ctx, &t.group, provider, func(ctx context.Context) (any, error) {
+		// A round that ended between the check above and this one may have stored a token.
+		if tok, ok := t.cached(provider); ok {
+			return tok, nil
+		}
+		return t.request(ctx, provider)
+	})
 	if err != nil {
 		return "", err
 	}
 	return v.(string), nil
+}
+
+func (t *tokenSource) cached(provider string) (string, bool) {
+	t.mu.Lock()
+	cached, ok := t.tokens[provider]
+	t.mu.Unlock()
+	return cached.value, ok && t.now().Before(cached.refreshAt)
 }
 
 func (t *tokenSource) request(ctx context.Context, provider string) (string, error) {

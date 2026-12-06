@@ -160,6 +160,36 @@ var _ = Describe("tokenSource", func() {
 		Expect(requests).To(BeEmpty())
 	})
 
+	It("lets a caller give up without failing the round the others share", func() {
+		hold, entered := make(chan struct{}), make(chan struct{}, 1)
+		client.PrependReactor("create", "serviceaccounts", func(k8stesting.Action) (bool, runtime.Object, error) {
+			entered <- struct{}{}
+			<-hold
+			return false, nil, nil
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		first := make(chan error, 1)
+		go func() {
+			_, err := src.token(ctx, "aws")
+			first <- err
+		}()
+		Eventually(entered).Should(Receive())
+
+		cancel()
+		Eventually(first).Should(Receive(MatchError(context.Canceled)))
+
+		second := make(chan string, 1)
+		go func() {
+			defer GinkgoRecover()
+			tok, err := src.token(context.Background(), "aws")
+			Expect(err).NotTo(HaveOccurred())
+			second <- tok
+		}()
+		close(hold)
+		Eventually(second).Should(Receive(Equal("secret-token-1")))
+		Expect(requests).To(HaveLen(1))
+	})
+
 	It("never puts the token in an error", func() {
 		_, err := src.token(context.Background(), "aws")
 		Expect(err).NotTo(HaveOccurred())
