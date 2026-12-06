@@ -122,6 +122,8 @@ func NewConfigFromCluster(ctx context.Context, c *ClusterGateway) (*restclient.C
 			cfg.CertData, cfg.KeyData = x.Certificate, x.PrivateKey
 		}
 		cfg.Dial = dialProvider
+		// never through a proxy from the environment: the proxy would resolve the spoke's name, past dialProvider
+		cfg.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
 	}
 	return cfg, nil
 }

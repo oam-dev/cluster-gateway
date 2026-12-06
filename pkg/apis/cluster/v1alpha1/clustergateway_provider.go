@@ -16,13 +16,20 @@ package v1alpha1
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pkg/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
+	"k8s.io/client-go/transport"
 )
 
 // ProviderRequest asks the credential provider of a Provider cluster for access to it.
@@ -78,6 +85,47 @@ var ProviderDial = func(context.Context, string, string) (net.Conn, error) {
 
 func dialProvider(ctx context.Context, network, address string) (net.Conn, error) {
 	return ProviderDial(ctx, network, address)
+}
+
+// providerTransports holds one connection pool per Provider cluster. client-go does not cache these: the Proxy
+// function makes its cache key uncacheable, and each config gets a new DialHolder. A new CA, client certificate
+// or server name replaces the pool; the bearer token is set per request by the wrappers around it.
+var providerTransports = struct {
+	sync.Mutex
+	m map[string]cachedTransport
+}{m: map[string]cachedTransport{}}
+
+type cachedTransport struct {
+	key [sha256.Size]byte
+	rt  *http.Transport
+}
+
+func providerTransport(cluster string, tc *transport.Config, tlsConfig *tls.Config) *http.Transport {
+	var b []byte
+	for _, part := range [][]byte{tc.TLS.CAData, tc.TLS.CertData, tc.TLS.KeyData, []byte(tc.TLS.ServerName)} {
+		b = append(binary.BigEndian.AppendUint64(b, uint64(len(part))), part...)
+	}
+	key := sha256.Sum256(b)
+
+	providerTransports.Lock()
+	defer providerTransports.Unlock()
+	cached, ok := providerTransports.m[cluster]
+	if ok && cached.key == key {
+		return cached.rt
+	}
+	if ok {
+		cached.rt.CloseIdleConnections()
+	}
+	// the settings client-go's own transport cache uses
+	rt := utilnet.SetTransportDefaults(&http.Transport{
+		Proxy:               tc.Proxy,
+		TLSHandshakeTimeout: 10 * time.Second,
+		TLSClientConfig:     tlsConfig,
+		MaxIdleConnsPerHost: 25,
+		DialContext:         tc.DialHolder.Dial,
+	})
+	providerTransports.m[cluster] = cachedTransport{key: key, rt: rt}
+	return rt
 }
 
 // providerError marks an error of a Provider cluster, which Connect returns to the caller as it is.
