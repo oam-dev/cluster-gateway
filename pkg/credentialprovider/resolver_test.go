@@ -218,11 +218,6 @@ var _ = Describe("Resolver", func() {
 		Entry("when the registration is deleted", func() {
 			Expect(client.CoreV1().Secrets("vela-system").Delete(context.Background(), sdkreg.SecretName(testProviderName), metav1.DeleteOptions{})).To(Succeed())
 		}, ReasonProviderNotRegistered, true),
-		Entry("when the registration cannot be listed", func() {
-			client.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
-				return true, nil, errors.New("the informer is not synced")
-			})
-		}, ReasonProviderUnavailable, true),
 		Entry("when the schema no longer admits the config", func() {
 			secrets := client.CoreV1().Secrets("vela-system")
 			s, err := secrets.Get(context.Background(), sdkreg.SecretName(testProviderName), metav1.GetOptions{})
@@ -233,6 +228,25 @@ var _ = Describe("Resolver", func() {
 			Expect(err).NotTo(HaveOccurred())
 		}, ReasonConfigInvalid, false),
 	)
+
+	It("keeps serving a cached entry while the registrations cannot be listed, and keeps it for after", func() {
+		mustResolve(request())
+		failing := &atomic.Bool{}
+		failing.Store(true)
+		client.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failing.Load() {
+				return true, nil, errors.New("the informer is not synced")
+			}
+			return false, nil, nil
+		})
+
+		Expect(mustResolve(request()).Token).To(HavePrefix(fakeTokenPrefix))
+		resolveError(Request{Cluster: "other", Provider: testProviderName, Config: []byte(`{"clusterName":"other"}`)}, ReasonProviderUnavailable)
+
+		failing.Store(false)
+		mustResolve(request())
+		expectCalls(1, 1)
+	})
 
 	It("calls the provider again once the gate is back on", func() {
 		mustResolve(request())

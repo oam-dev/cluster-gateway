@@ -77,7 +77,8 @@ func New(o Options) *Resolver {
 
 // Resolve checks the gate, the registration and the config on every call, then serves the cache or calls
 // the provider. The error is always *Error. With the gate off or no usable registration, everything held for
-// the provider is released.
+// the provider is released; while the registrations cannot be listed, a cached entry is served as long as a
+// stale one would be.
 func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 	if !r.enabled() {
 		r.release(req.Provider)
@@ -85,6 +86,9 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 	}
 	reg, err := r.registry.lookup(ctx, req.Provider)
 	if err != nil {
+		if e := (*Error)(nil); errors.As(err, &e) && e.Reason == ReasonProviderUnavailable {
+			return r.servable(req, err)
+		}
 		r.release(req.Provider)
 		return nil, err
 	}
@@ -117,6 +121,19 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Access, error) {
 		return nil, &Error{Reason: ReasonProviderUnavailable, Provider: req.Provider, Message: "the request ended before the provider answered: " + err.Error()}
 	}
 	return v.(Access).clone(), nil
+}
+
+// servable returns the cached access for req while it may be served stale, and err otherwise.
+func (r *Resolver) servable(req Request, err error) (*Access, error) {
+	config, cerr := schema.Canonicalize(req.Config)
+	if cerr != nil {
+		return nil, err
+	}
+	now := r.now()
+	if e, ok := r.cache.get(slot{req.Provider, req.Cluster}, cacheKey(req.Provider, req.Cluster, config), now); ok && e.servable(now) {
+		return e.access.clone(), nil
+	}
+	return nil, err
 }
 
 // clone copies the byte slices, which the cache and other callers share.
