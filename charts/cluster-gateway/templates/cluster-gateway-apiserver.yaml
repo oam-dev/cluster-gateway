@@ -83,3 +83,4 @@ spec:
               path: /readyz
               port: 9443
               scheme: HTTPS
+            periodSeconds: 2

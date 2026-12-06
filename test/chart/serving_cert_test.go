@@ -70,6 +70,7 @@ var _ = Describe("Serving certificate", func() {
 					Port:   intstr.FromInt32(9443),
 					Scheme: corev1.URISchemeHTTPS,
 				}},
+				PeriodSeconds: 2,
 			}))
 		})
 
