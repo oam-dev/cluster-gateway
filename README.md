@@ -131,6 +131,95 @@ to the hosting cluster which is basically responsible for:
 The addon-manager can be installed via simple helm commands, please refer to
 the installation guide [here](https://open-cluster-management.io/scenarios/pushing-kube-api-requests/#installation).
 
+### Serving certificate
+
+With `--cluster-gateway-tls-secret` set, the gateway creates and renews its own
+serving certificate and keeps the `caBundle` of its APIService in sync, so no
+Job or other controller has to patch it. Without the flag the gateway behaves
+as before (a self-signed certificate in memory, or `--tls-cert-file`).
+
+- At startup, before it serves, the gateway reads the Secret. It reuses the
+  certificate in it while that certificate is valid for at least 30 more days
+  and covers the Service; otherwise it issues a new one (valid for a year)
+  signed by the CA in the Secret, or by a new CA (valid for ten years) if that
+  CA is missing or about to expire. It writes `tls.crt` and `tls.key` to the
+  certificate directory and serves from there. If the Secret cannot be read or
+  written, it retries for about 30 seconds and then exits.
+- It then sets the APIService `caBundle` and `insecureSkipTLSVerify: false`. A
+  failure here is logged and does not stop the gateway.
+- Every resync period it repeats both steps. The served certificate is reloaded
+  from the directory when it changes. An APIService annotated for cert-manager
+  injection is left alone.
+- When the CA is replaced, the old CA stays in the `caBundle` for 24 hours.
+- Several replicas are safe: the Secret is written with optimistic concurrency,
+  so one replica wins and the others adopt its certificate.
+
+The Secret holds `ca`, `ca.key`, `tls.crt`, `tls.key` and, during a CA change,
+`ca.previous` with the annotation `servingcert.oam.dev/previous-ca-until`. This
+is the format KubeVela's vela-core uses for the same Secret, so a gateway given
+the Secret vela-core wrote keeps its CA and changes nothing on upgrade.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--cluster-gateway-tls-secret` | (unset: mode off) | `[namespace/]name` of the Secret; a bare name uses `--secret-namespace` |
+| `--cluster-gateway-service` | the APIService's `spec.service` | `[namespace/]name` of the Service the certificate is for |
+| `--cluster-gateway-apiservice` | `v1alpha1.cluster.core.oam.dev` | the APIService whose `caBundle` is set |
+| `--cluster-gateway-cert-dir` | `$TMPDIR/cluster-gateway-certs` | where `tls.crt` and `tls.key` are written |
+| `--cluster-gateway-tls-resync-period` | `1m` | how often the certificate and the `caBundle` are checked |
+
+The last four are refused unless `--cluster-gateway-tls-secret` is set, and
+`--tls-cert-file` or `--tls-private-key-file` cannot be combined with it.
+
+The gateway needs `get` and `update` on that one Secret and on that one
+APIService. It does not need `create` on Secrets (which cannot be limited to a
+name): whoever installs it creates the Secret empty, and the gateway fills it.
+If the Secret is missing and the gateway may not create it, the gateway exits
+with a message that says so.
+
+The standalone chart turns this on by default:
+
+| Value | Default | Meaning |
+|---|---|---|
+| `tls.autoGenerateCert` | `true` | turn the mode on |
+| `tls.secretName` | `cluster-gateway-tls` | the Secret, in `secretNamespace` |
+| `tls.apiServiceName` | `v1alpha1.cluster.core.oam.dev` | the APIService, for the flag and the RBAC alike |
+
+With the mode on, the chart passes the flags, mounts an `emptyDir` at
+`/var/run/cluster-gateway/serving-cert` (so a read-only root file system
+works), grants the Role `cluster-gateway-serving-cert` (`get`, `update` on the
+Secret by name) and the APIService rule in its ClusterRole, and creates the
+empty Secret unless one already exists. The Secret carries
+`helm.sh/resource-policy: keep`, so upgrades and `helm uninstall` leave it, and
+the CA, in place; delete it by hand after an uninstall. The chart's older
+`cluster-gateway-secret-reader` Role still grants every verb on Secrets in
+`secretNamespace`; keep that namespace free of ServiceAccounts with more
+privileges than the gateway. An upgrade with `--reuse-values` from values
+without a `tls` block leaves the mode off.
+
+To switch from cert-manager to this mode, delete the cert-manager
+`Certificate` and its Secret first: a cert-manager Secret has no `ca` key, so
+the gateway would replace its content with a new CA, which cert-manager would
+then overwrite.
+
+GitOps tools that render the chart with `helm template` (Argo CD, Flux) never
+see an existing object through `lookup`. They render the empty Secret and an
+APIService with `insecureSkipTLSVerify: true` and no `caBundle` on every sync,
+and the gateway writes them back within a resync period. Ignore differences on
+the Secret's `data` and on the APIService's `spec.caBundle` and
+`spec.insecureSkipTLSVerify`, or use cert-manager, for example in Argo CD:
+
+```yaml
+ignoreDifferences:
+  - kind: Secret
+    name: cluster-gateway-tls
+    namespace: open-cluster-management-credentials
+    jsonPointers: [/data]
+  - group: apiregistration.k8s.io
+    kind: APIService
+    name: v1alpha1.cluster.core.oam.dev
+    jsonPointers: [/spec/caBundle, /spec/insecureSkipTLSVerify]
+```
+
 ### Identity Passing
 
 When feature flag `ClientIdentityPenetration` is enabled, cluster-gateway will 
