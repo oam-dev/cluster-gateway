@@ -116,9 +116,24 @@ func (t *tokenSource) request(ctx context.Context, provider string) (string, err
 	if err != nil {
 		return "", fmt.Errorf("token request for ServiceAccount %s/%s: %w", namespace, name, err)
 	}
-	life := tr.Status.ExpirationTimestamp.Sub(issued)
+	if tr.Status.Token == "" {
+		return "", fmt.Errorf("token request for ServiceAccount %s/%s: the API server returned no token", namespace, name)
+	}
+	// The API server may grant more than asked for; the provider may still hold the gateway to the request.
+	life := min(tr.Status.ExpirationTimestamp.Sub(issued), tokenLifeSeconds*time.Second)
+	if life <= 0 {
+		return "", fmt.Errorf("token request for ServiceAccount %s/%s: the token expires at %s, not after it was issued",
+			namespace, name, tr.Status.ExpirationTimestamp.UTC().Format(time.RFC3339))
+	}
 	t.mu.Lock()
 	t.tokens[provider] = issuedToken{value: tr.Status.Token, refreshAt: issued.Add(life * 8 / 10)}
 	t.mu.Unlock()
 	return tr.Status.Token, nil
+}
+
+// forget drops the provider's token, for example after the provider refused it.
+func (t *tokenSource) forget(provider string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.tokens, provider)
 }

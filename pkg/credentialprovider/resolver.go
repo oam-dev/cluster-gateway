@@ -184,7 +184,7 @@ func (r *Resolver) describe(ctx context.Context, reg *registration, req Request,
 			return d.GetEndpoint(), d.GetCaPem(), nil
 		}
 		if status.Code(err) != codes.Unimplemented {
-			return "", nil, callError(req.Provider, "DescribeCluster", err)
+			return "", nil, r.callError(req.Provider, "DescribeCluster", err)
 		}
 	}
 	var c struct {
@@ -208,7 +208,7 @@ func (r *Resolver) getCredential(ctx context.Context, reg *registration, req Req
 		Cluster: req.Cluster, ConfigJson: config, Endpoint: endpoint, RequestId: newRequestID(), TriggeredBy: req.TriggeredBy,
 	})
 	if err != nil {
-		return nil, callError(req.Provider, "GetCredential", err)
+		return nil, r.callError(req.Provider, "GetCredential", err)
 	}
 	return cred, nil
 }
@@ -227,9 +227,13 @@ func (r *Resolver) connect(ctx context.Context, reg *registration, provider stri
 	return c, cctx, cancel, nil
 }
 
-// callError maps a gRPC error to the reason the design's error table names.
-func callError(provider, method string, err error) *Error {
+// callError maps a gRPC error to the reason the design's error table names. A provider that refused the
+// gateway's token gets a new one on the next call.
+func (r *Resolver) callError(provider, method string, err error) *Error {
 	st := status.Convert(err)
+	if st.Code() == codes.Unauthenticated {
+		r.tokens.forget(provider)
+	}
 	reason := ReasonProviderUnavailable
 	switch st.Code() {
 	case codes.PermissionDenied:

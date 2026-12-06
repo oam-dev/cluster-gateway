@@ -6,6 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -51,17 +54,31 @@ var _ = Describe("MountedIdentity", func() {
 			Expect(err).To(HaveOccurred())
 		},
 		Entry("a user subject", `{"sub":"system:user:alice"}`),
+		Entry("a user subject shaped like a ServiceAccount", `{"sub":"system:user:vela-system:cluster-gateway"}`),
+		Entry("an empty namespace", `{"sub":"system:serviceaccount::cluster-gateway"}`),
 		Entry("an empty name", `{"sub":"system:serviceaccount:vela-system:"}`),
 		Entry("extra parts", `{"sub":"system:serviceaccount:a:b:c"}`),
 		Entry("no subject", `{}`),
 		Entry("a payload that is not JSON", `not json`),
 	)
 
-	It("refuses a file that is not a JWT", func() {
-		Expect(os.WriteFile(tokenPath, []byte("opaque"), 0o600)).To(Succeed())
-		_, _, err := MountedIdentity()
-		Expect(err).To(HaveOccurred())
-	})
+	DescribeTable("refuses a file that is not a JWT, without quoting it",
+		func(content string) {
+			Expect(os.WriteFile(tokenPath, []byte(content), 0o600)).To(Succeed())
+
+			_, _, err := MountedIdentity()
+
+			Expect(err).To(HaveOccurred())
+			for _, part := range strings.Split(strings.TrimSpace(content), ".") {
+				Expect(strings.Contains(err.Error(), part)).To(BeFalse(), "the error quotes the token file")
+			}
+		},
+		Entry("one opaque value", "opaque-secret-value"),
+		Entry("two segments", "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6YTpiIn0"),
+		Entry("a padded base64 payload",
+			"eyJhbGciOiJSUzI1NiJ9."+base64.URLEncoding.EncodeToString([]byte(`{"sub":"system:serviceaccount:vela-system:gw"}`))+".c2lnbmF0dXJlLXNlY3JldA"),
+		Entry("a payload that is not JSON", "eyJhbGciOiJSUzI1NiJ9.bm90LWpzb24tc2VjcmV0.c2lnbmF0dXJlLXNlY3JldA"),
+	)
 
 	It("returns an error when the token file is missing", func() {
 		_, _, err := MountedIdentity()
@@ -76,12 +93,14 @@ var _ = Describe("tokenSource", func() {
 		requests []*k8stesting.CreateActionImpl
 		issued   int
 		failWith error
+		life     time.Duration // the life the API server gives each token
+		empty    bool          // the API server answers without a token
 		src      *tokenSource
 	)
 
 	BeforeEach(func() {
 		now = time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-		requests, issued, failWith = nil, 0, nil
+		requests, issued, failWith, life, empty = nil, 0, nil, 10*time.Minute, false
 		client = fake.NewClientset()
 		client.PrependReactor("create", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
 			ca := a.(k8stesting.CreateActionImpl)
@@ -93,7 +112,10 @@ var _ = Describe("tokenSource", func() {
 			tr := ca.GetObject().(*authnv1.TokenRequest).DeepCopy()
 			tr.Status = authnv1.TokenRequestStatus{
 				Token:               "secret-token-" + string(rune('0'+issued)),
-				ExpirationTimestamp: metav1.NewTime(now.Add(10 * time.Minute)),
+				ExpirationTimestamp: metav1.NewTime(now.Add(life)),
+			}
+			if empty {
+				tr.Status.Token = ""
 			}
 			return true, tr, nil
 		})
@@ -131,6 +153,81 @@ var _ = Describe("tokenSource", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fresh).To(Equal("secret-token-2"))
 		Expect(requests).To(HaveLen(2))
+	})
+
+	It("assumes no more than the requested 600 seconds of life when the API server grants more", func() {
+		life = 15 * time.Minute
+		first, err := src.token(context.Background(), "aws")
+		Expect(err).NotTo(HaveOccurred())
+
+		now = now.Add(8*time.Minute - time.Second)
+		Expect(src.token(context.Background(), "aws")).To(Equal(first))
+		now = now.Add(time.Second)
+		Expect(src.token(context.Background(), "aws")).To(Equal("secret-token-2"))
+		Expect(requests).To(HaveLen(2))
+	})
+
+	DescribeTable("refuses a token it cannot use, and keeps none",
+		func(setup func()) {
+			setup()
+
+			_, err := src.token(context.Background(), "aws")
+			Expect(err).To(HaveOccurred())
+			_, err = src.token(context.Background(), "aws")
+			Expect(err).To(HaveOccurred())
+
+			Expect(requests).To(HaveLen(2))
+		},
+		Entry("one that expires when it is issued", func() { life = 0 }),
+		Entry("one that expired before it was issued", func() { life = -time.Minute }),
+		Entry("an empty token", func() { empty = true }),
+	)
+
+	It("requests a new token after the provider refused the cached one", func() {
+		first, err := src.token(context.Background(), "aws")
+		Expect(err).NotTo(HaveOccurred())
+
+		src.forget("aws")
+
+		fresh, err := src.token(context.Background(), "aws")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fresh).NotTo(Equal(first))
+		Expect(requests).To(HaveLen(2))
+	})
+
+	It("makes one TokenRequest for concurrent callers", func() {
+		var count atomic.Int32
+		hold, entered := make(chan struct{}), make(chan struct{}, 1)
+		client.PrependReactor("create", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			count.Add(1)
+			entered <- struct{}{}
+			<-hold
+			tr := a.(k8stesting.CreateActionImpl).GetObject().(*authnv1.TokenRequest).DeepCopy()
+			tr.Status = authnv1.TokenRequestStatus{Token: "shared-token", ExpirationTimestamp: metav1.NewTime(now.Add(10 * time.Minute))}
+			return true, tr, nil
+		})
+		var started, done sync.WaitGroup
+		tokens := make(chan string, 20)
+		for range 20 {
+			started.Add(1)
+			done.Go(func() {
+				defer GinkgoRecover()
+				started.Done()
+				tok, err := src.token(context.Background(), "aws")
+				Expect(err).NotTo(HaveOccurred())
+				tokens <- tok
+			})
+		}
+		started.Wait()
+		Eventually(entered).Should(Receive())
+		close(hold)
+		done.Wait()
+		close(tokens)
+
+		Expect(count.Load()).To(Equal(int32(1)))
+		for tok := range tokens {
+			Expect(tok).To(Equal("shared-token"))
+		}
 	})
 
 	It("keeps one token per provider", func() {

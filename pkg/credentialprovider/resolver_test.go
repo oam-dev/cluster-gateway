@@ -309,6 +309,14 @@ var _ = Describe("Resolver", func() {
 		}, ReasonProviderNotRegistered),
 	)
 
+	It("requests a new gateway token after the provider refused one (UNAUTHENTICATED)", func() {
+		reject.Store(true)
+		resolveError(request(), ReasonProviderUnavailable)
+
+		reject.Store(false)
+		Expect(mustResolve(request()).Token).To(HavePrefix(fakeTokenPrefix))
+	})
+
 	It("serves a stale credential while the provider is unavailable, backing off between calls", func() {
 		first := mustResolve(request())
 		cloud.MakeUnavailable()
