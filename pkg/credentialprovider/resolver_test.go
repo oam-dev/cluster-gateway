@@ -683,6 +683,56 @@ var _ = Describe("Resolver", func() {
 		expectCalls(1, 1)
 	})
 
+	It("does not fail a call for another cluster on the same connection when one cluster's call is UNAVAILABLE", func() {
+		hold, entered := make(chan struct{}), make(chan struct{}, 1)
+		prov.set(func() { prov.hold, prov.entered = hold, entered })
+		done := make(chan error, 1)
+		go func() {
+			_, err := resolver.Resolve(context.Background(), request())
+			done <- err
+		}()
+		Eventually(entered).Should(Receive())
+		prov.set(func() { prov.hold, prov.credentialErr = nil, status.Error(codes.Unavailable, "cloud throttled") })
+
+		resolveError(Request{Cluster: "other", Provider: testProviderName, Config: []byte(`{"clusterName":"other"}`)}, ReasonProviderUnavailable)
+		close(hold)
+
+		Eventually(done).Should(Receive(BeNil()))
+	})
+
+	DescribeTable("does not build a new connection for each call during a provider outage",
+		func(serve func(net.Listener)) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			Expect(err).NotTo(HaveOccurred())
+			counted := &countingListener{Listener: lis}
+			DeferCleanup(func() { _ = lis.Close() })
+			serve(counted)
+			writeRegistration(client, "2", lis.Addr().String(), prov.ca, "credential,describe")
+
+			for i := range 20 {
+				cluster := fmt.Sprintf("c%d", i)
+				resolveError(Request{Cluster: cluster, Provider: testProviderName, Config: []byte(`{"clusterName":"` + cluster + `"}`)}, ReasonProviderUnavailable)
+			}
+
+			Expect(counted.accepted.Load()).To(BeNumerically("<=", 2))
+		},
+		Entry("a provider that drops every connection", func(l net.Listener) {
+			go func() {
+				for {
+					c, err := l.Accept()
+					if err != nil {
+						return
+					}
+					_ = c.Close()
+				}
+			}()
+		}),
+		Entry("a provider that answers UNAVAILABLE", func(l net.Listener) {
+			cloud.MakeUnavailable()
+			go func() { _ = prov.server.Serve(l) }()
+		}),
+	)
+
 	It("builds a new connection when only the registration endpoint changes", func() {
 		mustResolve(request())
 		lis, err := net.Listen("tcp", "127.0.0.1:0")

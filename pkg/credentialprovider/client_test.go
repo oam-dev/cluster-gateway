@@ -1,6 +1,8 @@
 package credentialprovider
 
 import (
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"google.golang.org/grpc/connectivity"
@@ -9,7 +11,7 @@ import (
 var _ = Describe("clients", func() {
 	It("does not let callers holding an older and a newer registration close each other's connection", func() {
 		ca, _ := newServingPair()
-		c := newClients()
+		c := newClients(time.Now)
 		older := &registration{endpoint: "127.0.0.1:1001", ca: ca, seq: 1, secretName: "r"}
 		newer := &registration{endpoint: "127.0.0.1:1002", ca: ca, seq: 2, secretName: "r"}
 		cc, e := c.get("fake", newer)
@@ -30,20 +32,19 @@ var _ = Describe("clients", func() {
 		Expect(cc.GetState()).To(Equal(connectivity.Shutdown))
 	})
 
-	It("closes the connection a failed call used, and only that one", func() {
+	It("keeps a connection that is not Ready, which redials under backoff by itself", func() {
 		ca, _ := newServingPair()
-		c := newClients()
-		first, e := c.get("fake", &registration{endpoint: "127.0.0.1:1001", ca: ca, seq: 1})
+		c := newClients(time.Now)
+		reg := &registration{endpoint: "127.0.0.1:1001", ca: ca, seq: 1}
+		cc, e := c.get("fake", reg)
 		Expect(e).To(BeNil())
+		DeferCleanup(cc.Close)
 
-		c.reset("fake", first)
-		Expect(first.GetState()).To(Equal(connectivity.Shutdown))
-		second, e := c.get("fake", &registration{endpoint: "127.0.0.1:1001", ca: ca, seq: 1})
+		c.reset("fake", cc)
+
+		again, e := c.get("fake", reg)
 		Expect(e).To(BeNil())
-		DeferCleanup(second.Close)
-		Expect(second).NotTo(BeIdenticalTo(first))
-
-		c.reset("fake", first)
-		Expect(second.GetState()).NotTo(Equal(connectivity.Shutdown))
+		Expect(again).To(BeIdenticalTo(cc))
+		Expect(cc.GetState()).NotTo(Equal(connectivity.Shutdown))
 	})
 })

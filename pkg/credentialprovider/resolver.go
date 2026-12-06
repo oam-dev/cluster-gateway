@@ -69,7 +69,7 @@ func New(o Options) *Resolver {
 		enabled:  o.Enabled,
 		registry: newRegistry(o.Secrets),
 		tokens:   newTokenSource(o.Client, o.Identity, now),
-		clients:  newClients(),
+		clients:  newClients(now),
 		cache:    newCache(),
 		now:      now,
 	}
@@ -308,7 +308,7 @@ func (r *Resolver) connect(ctx context.Context, reg *registration, provider stri
 }
 
 // callError maps a gRPC error to the reason the design's error table names. A provider that refused the
-// gateway's token gets a new one on the next call; after UNAVAILABLE the next call dials again.
+// gateway's token gets a new one on the next call; after UNAVAILABLE on a Ready connection the next call may dial again.
 func (r *Resolver) callError(provider, method, requestID string, cc *grpc.ClientConn, err error) *Error {
 	st := status.Convert(err)
 	switch st.Code() {

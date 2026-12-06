@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 )
@@ -31,8 +32,10 @@ var connectParams = grpc.ConnectParams{
 
 // clients keeps one gRPC connection per provider, rebuilt when a newer registration has another endpoint or CA.
 type clients struct {
-	mu    sync.Mutex
-	conns map[string]*providerConn
+	mu      sync.Mutex
+	conns   map[string]*providerConn
+	resetAt map[string]time.Time // the last reset per provider
+	now     func() time.Time
 }
 
 type providerConn struct {
@@ -42,8 +45,8 @@ type providerConn struct {
 	cc       *grpc.ClientConn
 }
 
-func newClients() *clients {
-	return &clients{conns: map[string]*providerConn{}}
+func newClients(now func() time.Time) *clients {
+	return &clients{conns: map[string]*providerConn{}, resetAt: map[string]time.Time{}, now: now}
 }
 
 func (c *clients) get(provider string, reg *registration) (*grpc.ClientConn, *Error) {
@@ -83,15 +86,23 @@ func (c *clients) get(provider string, reg *registration) (*grpc.ClientConn, *Er
 	return cc, nil
 }
 
-// reset closes and forgets the provider's connection if it still is cc, so the next call dials again through
-// the Service. A provider pod that lost leadership answers UNAVAILABLE but keeps its connections open.
+// reset forgets the provider's connection if it still is cc and is Ready, so the next call dials again through
+// the Service: a provider pod that lost leadership answers UNAVAILABLE but keeps its connections open. A
+// connection that is not Ready already redials under backoff. At most one reset per provider per firstBackoff,
+// and the old connection is closed only after callTimeout, so the calls still running on it can finish.
 func (c *clients) reset(provider string, cc *grpc.ClientConn) {
+	if cc.GetState() != connectivity.Ready {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if pc := c.conns[provider]; pc != nil && pc.cc == cc {
-		_ = pc.cc.Close()
-		delete(c.conns, provider)
+	pc, now := c.conns[provider], c.now()
+	if pc == nil || pc.cc != cc || now.Sub(c.resetAt[provider]) < firstBackoff {
+		return
 	}
+	c.resetAt[provider] = now
+	delete(c.conns, provider)
+	time.AfterFunc(callTimeout, func() { _ = cc.Close() })
 }
 
 // callContext carries the bearer token and the call deadline.
@@ -125,6 +136,7 @@ func (c *clients) drop(provider string) {
 		_ = pc.cc.Close()
 		delete(c.conns, provider)
 	}
+	delete(c.resetAt, provider)
 }
 
 // close closes every connection.
