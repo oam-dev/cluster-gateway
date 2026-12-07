@@ -5,6 +5,9 @@ metadata:
   labels:
     api: cluster-extension-apiserver
     apiserver: "true"
+    {{- with .Values.commonLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 spec:
   version: v1alpha1
   group: cluster.core.oam.dev
