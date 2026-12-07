@@ -337,6 +337,9 @@ func convertProvider(ctx context.Context, secret *v1.Secret, withCredential bool
 		}},
 		Status: ClusterGatewayStatus{Cloud: cloud},
 	}
+	if validName {
+		c.Spec.Provider = req.Provider
+	}
 	return withStatus(c, secret)
 }
 

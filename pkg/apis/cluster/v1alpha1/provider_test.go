@@ -277,6 +277,26 @@ var _ = Describe("Provider credential type", func() {
 			Expect(resolver.resolved()).To(BeEmpty())
 		})
 
+		It("show the provider name in spec.provider and resolve nothing", func() {
+			for _, gw := range readAll() {
+				Expect(gw.Spec.Provider).To(Equal(providerName))
+			}
+			Expect(resolver.resolved()).To(BeEmpty())
+		})
+
+		It("leave spec.provider empty for a cluster that is not a Provider cluster", func() {
+			secret := providerClusterSecret(ClusterEndpointTypeConst, map[string][]byte{
+				"endpoint": []byte("https://spoke.example.test:6443"),
+				"token":    []byte("static-token"),
+			})
+			secret.Labels[common.LabelKeyClusterCredentialType] = string(CredentialTypeServiceAccountToken)
+			useClusterSecret(secret)
+
+			got, err := storage.Get(caller, providerCluster, &metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.(*ClusterGateway).Spec.Provider).To(BeEmpty())
+		})
+
 		It("show no endpoint before a resolver is installed", func() {
 			SetProviderResolver(nil)
 
