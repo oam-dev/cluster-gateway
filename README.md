@@ -131,6 +131,14 @@ to the hosting cluster which is basically responsible for:
 The addon-manager can be installed via simple helm commands, please refer to
 the installation guide [here](https://open-cluster-management.io/scenarios/pushing-kube-api-requests/#installation).
 
+### Chart values
+
+| Value | Default | Meaning |
+|---|---|---|
+| `secretNamespace` | `vela-system` | the namespace the gateway reads cluster Secrets from |
+| `createSecretNamespace` | `false` | create `secretNamespace`; leave it false when the namespace already exists, as `vela-system` does |
+| `commonLabels` | `{}` | labels added to every object the chart renders and to the Deployment's pod template; they are not added to any selector |
+
 ### Serving certificate
 
 With `--cluster-gateway-tls-secret` set, the gateway creates and renews its own
@@ -201,8 +209,8 @@ Secret by name) and, in its ClusterRole, `get` and `update` on the APIService
 `v1alpha1.cluster.core.oam.dev` (its name is fixed by the group and version the
 gateway serves), and creates the empty Secret unless one already exists. The
 Secret carries `helm.sh/resource-policy: keep`, so an upgrade leaves it, and the
-CA, in place. `helm uninstall` skips the Secret but deletes the
-`secretNamespace` Namespace, which the chart creates, and the Secret goes with
+CA, in place. `helm uninstall` skips the Secret. If `createSecretNamespace` is
+true, it also deletes the `secretNamespace` Namespace and the Secret goes with
 it: the next install starts with a new CA. The chart's
 `cluster-gateway-secret-reader` Role grants `get`, `list`, `watch` and `update`
 on Secrets in `secretNamespace`, for the cluster Secrets; no Role of the chart
@@ -241,7 +249,7 @@ alone; to keep the diff quiet, ignore it:
 ignoreDifferences:
   - kind: Secret
     name: cluster-gateway-tls
-    namespace: open-cluster-management-credentials
+    namespace: vela-system
     jsonPointers: [/data]
 ```
 

@@ -2,7 +2,7 @@
 {{- $secretName := .Values.tls.secretName | default "cluster-gateway-tls" }}
 {{- if not (lookup "v1" "Secret" .Values.secretNamespace $secretName) }}
 # Created empty so that the gateway needs no create permission on Secrets; the gateway fills it.
-# Kept on upgrade: it holds the CA the APIService trusts. Uninstall deletes it with the secretNamespace Namespace.
+# Kept on upgrade: it holds the CA the APIService trusts. Uninstall deletes it only with the secretNamespace Namespace, which the chart creates when createSecretNamespace is true.
 apiVersion: v1
 kind: Secret
 metadata:

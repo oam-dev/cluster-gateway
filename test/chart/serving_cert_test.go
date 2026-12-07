@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	secretNamespace   = "open-cluster-management-credentials"
+	secretNamespace   = "vela-system"
 	servingCertRole   = "cluster-gateway-serving-cert"
 	servingCertDir    = "/var/run/cluster-gateway/serving-cert"
 	readerClusterRole = "open-cluster-management:cluster-gateway:managedcluster-reader"

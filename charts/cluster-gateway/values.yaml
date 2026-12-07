@@ -8,7 +8,9 @@ replicas: 1
 # Labels added to every rendered object and to the pod template, never to a selector
 commonLabels: {}
 # A secured namespace for reading cluster secrets
-secretNamespace: open-cluster-management-credentials
+secretNamespace: vela-system
+# Create secretNamespace. Leave false when it already exists, such as vela-system
+createSecretNamespace: false
 
 ocmIntegration:
   enabled: false
