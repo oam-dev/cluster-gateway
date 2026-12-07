@@ -139,6 +139,14 @@ the installation guide [here](https://open-cluster-management.io/scenarios/pushi
 | `createSecretNamespace` | `false` | create `secretNamespace`; leave it false when the namespace already exists, as `vela-system` does |
 | `commonLabels` | `{}` | labels added to every object the chart renders and to the Deployment's pod template; they are not added to any selector |
 
+**Upgrading a release whose chart created the namespace.** Earlier versions of
+this chart always created `secretNamespace`. If you upgrade such a release and
+leave `createSecretNamespace` at `false`, Helm sees that the Namespace is no
+longer part of the release and deletes it, together with every cluster Secret
+in it. Before the upgrade, either set `createSecretNamespace: true` and keep
+your `secretNamespace`, or add the annotation `helm.sh/resource-policy: keep`
+to the Namespace so that Helm leaves it in place.
+
 ### Serving certificate
 
 With `--cluster-gateway-tls-secret` set, the gateway creates and renews its own
