@@ -121,7 +121,7 @@ jobs:
             --set featureGate.secretCache=true \
             --set tag=latest
           kubectl wait --for=condition=Available apiservice/v1alpha1.cluster.core.oam.dev
-          go run ./e2e/env/prepare | kubectl apply -f -
+          go run ./e2e/env/prepare --secret-namespace vela-system | kubectl apply -f -
       - name: Run Make test
         run: |
           kubectl get clustergateway
