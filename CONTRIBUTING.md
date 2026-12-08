@@ -22,13 +22,17 @@ lists the exemptions.
 
 ## Quick start
 
-You need Go (the version in `go.mod`), `make` and, for end-to-end tests, Docker.
+You need Go (the version in `go.mod`), `make` and, for end-to-end tests, Docker, kind and Helm.
 
 ```bash
 make test        # unit tests (CI runs this)
 make fmt vet     # format and vet
-make test-e2e    # end-to-end tests against a local cluster (CI runs this)
+make test-e2e    # end-to-end tests (CI runs this)
 ```
+
+`make test` needs the envtest binaries: set `KUBEBUILDER_ASSETS` as the "install Kubebuilder" step in
+[ci.yaml](./.github/workflows/ci.yaml) does. `make test-e2e` needs a kind cluster with the gateway image loaded
+and installed; follow the `e2e-cluster-gateway` job in the same file.
 
 ## Pull request titles and commit messages
 
