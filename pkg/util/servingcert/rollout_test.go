@@ -101,12 +101,12 @@ var _ = Describe("Switching an insecure APIService to verified TLS", func() {
 		Entry("a Deployment that does not exist", func() client.Client { return newClient() }, true,
 			"Deployment gateway-system/gateway-deployment does not exist: check --cluster-gateway-deployment"),
 		Entry("no get on the Deployment", func() client.Client {
-			return interceptor.NewClient(newClient(), interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme).Build(), interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 				return apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "gateway-deployment", errors.New("no RBAC"))
 			}})
 		}, true, "the gateway may not get Deployment gateway-system/gateway-deployment: grant get on it"),
 		Entry("a timeout, which is retried", func() client.Client {
-			return interceptor.NewClient(newClient(), interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme).Build(), interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 				return apierrors.NewTimeoutError("slow", 1)
 			}})
 		}, false, "cannot read Deployment gateway-system/gateway-deployment"),
