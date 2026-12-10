@@ -197,7 +197,7 @@ the Secret vela-core wrote keeps its CA and changes nothing on upgrade.
 | `--cluster-gateway-tls-resync-period` | `1m` | how often the certificate and the `caBundle` are checked |
 | `--cluster-gateway-deployment` | (unset: switch at once) | `[namespace/]name` of the gateway's own Deployment; an APIService still in insecure TLS mode is switched to verified TLS only after this Deployment's rollout is complete. The chart sets it. |
 
-The last four are refused unless `--cluster-gateway-tls-secret` is set, and
+The last five are refused unless `--cluster-gateway-tls-secret` is set, and
 `--tls-cert-file` or `--tls-private-key-file` cannot be combined with it.
 
 The gateway needs `get` and `update` on that one Secret and on that one
@@ -241,7 +241,10 @@ finished the rollout (the new generation observed, every replica updated and
 available, no pod of the previous ReplicaSet left). Until then it logs
 `Keeping the APIService in insecure TLS mode until the gateway rollout is
 complete` with the reason, once per change. A rollout that never completes
-keeps the old mode. The switch happens within a minute of the rollout's end
+keeps the old mode. If the Deployment does not exist (a wrong `--cluster-gateway-deployment`) or
+the gateway may not `get` it (missing RBAC), the gateway logs the error
+`Cannot read the gateway Deployment` once, with the Deployment and what to
+fix, and keeps the old mode until it can read it. The switch happens within a minute of the rollout's end
 (`--cluster-gateway-tls-resync-period`). The gateway needs `get` on its own
 Deployment, which the chart grants by name. A fresh install, or an upgrade of
 a release whose APIService already verifies TLS, switches at once, as before:

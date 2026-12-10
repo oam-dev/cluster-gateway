@@ -2,13 +2,16 @@ package servingcert
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/util/cert"
@@ -16,6 +19,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 var _ = Describe("Switching an insecure APIService to verified TLS", func() {
@@ -85,6 +89,29 @@ var _ = Describe("Switching an insecure APIService to verified TLS", func() {
 		Entry("new pods not all available", deployment(2, 2, 2, 1, 3, 3)),
 		Entry("the controller has not seen the new generation", deployment(2, 2, 2, 2, 4, 3)),
 		Entry("the Deployment cannot be read", nil),
+	)
+
+	DescribeTable("tells a misconfiguration, which is logged as an error, from a wait that fixes itself",
+		func(c func() client.Client, misconfigured bool, reason string) {
+			done, got, err := rolloutComplete(ctx, c(), deploy)
+			Expect(done).To(BeFalse())
+			Expect(err != nil).To(Equal(misconfigured))
+			Expect(got).To(ContainSubstring(reason))
+		},
+		Entry("a Deployment that does not exist", func() client.Client { return newClient() }, true,
+			"Deployment gateway-system/gateway-deployment does not exist: check --cluster-gateway-deployment"),
+		Entry("no get on the Deployment", func() client.Client {
+			return interceptor.NewClient(newClient(), interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "gateway-deployment", errors.New("no RBAC"))
+			}})
+		}, true, "the gateway may not get Deployment gateway-system/gateway-deployment: grant get on it"),
+		Entry("a timeout, which is retried", func() client.Client {
+			return interceptor.NewClient(newClient(), interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return apierrors.NewTimeoutError("slow", 1)
+			}})
+		}, false, "cannot read Deployment gateway-system/gateway-deployment"),
+		Entry("a rollout in progress", func() client.Client { return newClient(deployment(2, 2, 1, 2, 3, 3)) }, false,
+			"1 of 2 replicas updated"),
 	)
 
 	It("writes the caBundle and switches to verified TLS in one update once the rollout is complete", func() {

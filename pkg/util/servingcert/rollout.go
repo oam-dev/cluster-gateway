@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,10 +26,19 @@ func SetRolloutDeployment(d *types.NamespacedName) { rolloutDeployment.Store(d) 
 // rolloutComplete reports whether the Deployment has finished its rollout: the controller observed the current
 // generation, and every replica it wants is updated and available, with no pod of an older ReplicaSet left.
 // A Deployment scaled to zero is complete: no pod serves anything. A read error is not complete.
-func rolloutComplete(ctx context.Context, c client.Client, nn types.NamespacedName) (bool, string) {
+// misconfigured is set when the read fails in a way that does not fix itself: the Deployment does not exist
+// (a wrong --cluster-gateway-deployment) or the gateway may not get it (missing RBAC). Other read errors,
+// such as a timeout, are treated like a rollout in progress.
+func rolloutComplete(ctx context.Context, c client.Client, nn types.NamespacedName) (done bool, reason string, misconfigured error) {
 	d := &appsv1.Deployment{}
 	if err := c.Get(ctx, nn, d); err != nil {
-		return false, fmt.Sprintf("cannot read Deployment %s: %v", nn, err)
+		switch {
+		case apierrors.IsNotFound(err):
+			return false, fmt.Sprintf("Deployment %s does not exist: check --cluster-gateway-deployment", nn), err
+		case apierrors.IsForbidden(err):
+			return false, fmt.Sprintf("the gateway may not get Deployment %s: grant get on it to the gateway ServiceAccount", nn), err
+		}
+		return false, fmt.Sprintf("cannot read Deployment %s: %v", nn, err), nil
 	}
 	want := int32(1)
 	if d.Spec.Replicas != nil {
@@ -37,15 +47,15 @@ func rolloutComplete(ctx context.Context, c client.Client, nn types.NamespacedNa
 	s := d.Status
 	switch {
 	case s.ObservedGeneration < d.Generation:
-		return false, fmt.Sprintf("Deployment %s: generation %d not observed yet (observed %d)", nn, d.Generation, s.ObservedGeneration)
+		return false, fmt.Sprintf("Deployment %s: generation %d not observed yet (observed %d)", nn, d.Generation, s.ObservedGeneration), nil
 	case s.UpdatedReplicas != want:
-		return false, fmt.Sprintf("Deployment %s: %d of %d replicas updated", nn, s.UpdatedReplicas, want)
+		return false, fmt.Sprintf("Deployment %s: %d of %d replicas updated", nn, s.UpdatedReplicas, want), nil
 	case s.Replicas != want:
-		return false, fmt.Sprintf("Deployment %s: %d replicas, %d wanted (pods of the previous release remain)", nn, s.Replicas, want)
+		return false, fmt.Sprintf("Deployment %s: %d replicas, %d wanted (pods of the previous release remain)", nn, s.Replicas, want), nil
 	case s.AvailableReplicas != want:
-		return false, fmt.Sprintf("Deployment %s: %d of %d replicas available", nn, s.AvailableReplicas, want)
+		return false, fmt.Sprintf("Deployment %s: %d of %d replicas available", nn, s.AvailableReplicas, want), nil
 	}
-	return true, ""
+	return true, "", nil
 }
 
 // waitLog logs why the switch to verified TLS waits, once per distinct reason, so a rollout that never
@@ -55,13 +65,19 @@ var waitLog struct {
 	last string
 }
 
-func logRolloutWait(apiServiceName, reason string) {
+func logRolloutWait(apiServiceName, reason string, misconfigured error) {
 	waitLog.Lock()
 	defer waitLog.Unlock()
 	if waitLog.last == reason {
 		return
 	}
 	waitLog.last = reason
+	if misconfigured != nil {
+		// Not a rollout in progress: it stays like this until the flag or the RBAC is fixed.
+		klog.ErrorS(misconfigured, "Cannot read the gateway Deployment: keeping the APIService in insecure TLS mode until it can be read",
+			"apiService", apiServiceName, "reason", reason)
+		return
+	}
 	klog.InfoS("Keeping the APIService in insecure TLS mode until the gateway rollout is complete",
 		"apiService", apiServiceName, "reason", reason)
 }
@@ -72,9 +88,9 @@ func readyToVerify(ctx context.Context, c client.Client, apiServiceName string) 
 	if nn == nil {
 		return true
 	}
-	done, reason := rolloutComplete(ctx, c, *nn)
+	done, reason, misconfigured := rolloutComplete(ctx, c, *nn)
 	if !done {
-		logRolloutWait(apiServiceName, reason)
+		logRolloutWait(apiServiceName, reason, misconfigured)
 		return false
 	}
 	return true
