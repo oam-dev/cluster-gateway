@@ -1,12 +1,18 @@
 # Build the manager binary
-FROM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS builder
-ARG OS
-ARG ARCH
+FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS builder
+# buildx sets TARGETOS/TARGETARCH per platform; OS/ARCH (from the Makefile) override them
+ARG TARGETOS
+ARG TARGETARCH
+ARG OS=${TARGETOS}
+ARG ARCH=${TARGETARCH}
 
 WORKDIR /workspace
 # Copy the Go Modules manifests
 COPY go.mod go.mod
 COPY go.sum go.sum
+# The manifests of the SDK module the root go.mod replaces with a local path
+COPY credential-providers/go.mod credential-providers/go.mod
+COPY credential-providers/go.sum credential-providers/go.sum
 # cache deps before building and copying source so that we don't need to re-download as much
 # and so that source changes don't invalidate our downloaded layer
 RUN go mod download
@@ -15,6 +21,7 @@ RUN go mod download
 COPY cmd/ cmd/
 COPY pkg/ pkg/
 COPY hack/ hack/
+COPY credential-providers/ credential-providers/
 
 ARG API_GROUP_NAME=cluster.core.oam.dev
 

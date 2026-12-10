@@ -24,6 +24,7 @@ import (
 	gopath "path"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/apiserver/pkg/server"
@@ -48,6 +49,7 @@ import (
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/transport"
 
+	"github.com/oam-dev/cluster-gateway/pkg/util/dialpolicy"
 	"github.com/oam-dev/cluster-gateway/pkg/util/loopback"
 )
 
@@ -107,10 +109,6 @@ func (c *ClusterGatewayProxy) Connect(ctx context.Context, id string, options ru
 	if c.Parent == nil {
 		return nil, fmt.Errorf("no parent storage found")
 	}
-	clusterGateway, err := c.Parent.getWithCredential(ctx, id)
-	if err != nil {
-		return nil, fmt.Errorf("no such cluster %v", id)
-	}
 
 	reqInfo, _ := request.RequestInfoFrom(ctx)
 	factory := request.RequestInfoFactory{
@@ -155,6 +153,16 @@ func (c *ClusterGatewayProxy) Connect(ctx context.Context, id string, options ru
 		if decision != authorizer.DecisionAllow {
 			return nil, fmt.Errorf("proxying by user %v is forbidden authorization failed", user.GetName())
 		}
+	}
+
+	// Resolved after the authorization check, so a refused caller never makes a provider issue a credential.
+	clusterGateway, err := c.Parent.getWithCredential(ctx, id)
+	if err != nil {
+		var providerErr providerError
+		if errors.As(err, &providerErr) {
+			return nil, providerErr.err
+		}
+		return nil, fmt.Errorf("no such cluster %v", id)
 	}
 
 	return &proxyHandler{
@@ -266,7 +274,27 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 	if p.impersonate || utilfeature.DefaultFeatureGate.Enabled(featuregates.ClientIdentityPenetration) {
 		cfg.Impersonate = p.getImpersonationConfig(request)
 	}
-	rt, err := restclient.TransportFor(cfg)
+	transportCfg, err := cfg.TransportConfig()
+	if err != nil {
+		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating transport config %s", cluster.Name))
+		return
+	}
+	tlsConfig, err := transport.TLSConfigFor(transportCfg)
+	if err != nil {
+		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating tls config %s", cluster.Name))
+		return
+	}
+	provider := cluster.Spec.Access.Credential.Type == CredentialTypeProvider
+	var rt http.RoundTripper
+	if provider {
+		rt, err = transport.HTTPWrappersForConfig(transportCfg, providerTransport(time.Now(), cluster.Name, transportCfg, tlsConfig))
+	} else {
+		if SpokeDialHolder != nil && cluster.Spec.Access.Endpoint.Type == ClusterEndpointTypeConst {
+			// TransportConfig makes a new holder each call, which would defeat the transport cache.
+			transportCfg.DialHolder = SpokeDialHolder
+		}
+		rt, err = transport.New(transportCfg)
+	}
 	if err != nil {
 		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating cluster proxy client %s", cluster.Name))
 		return
@@ -284,24 +312,33 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 		nil)
 
 	const defaultFlushInterval = 200 * time.Millisecond
-	transportCfg, err := cfg.TransportConfig()
-	if err != nil {
-		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating transport config %s", cluster.Name))
-		return
-	}
-	tlsConfig, err := transport.TLSConfigFor(transportCfg)
-	if err != nil {
-		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating tls config %s", cluster.Name))
-		return
-	}
 	upgrader, err := transport.HTTPWrappersForConfig(transportCfg, apiproxy.MirrorRequest)
 	if err != nil {
 		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating upgrader client %s", cluster.Name))
 		return
 	}
+	// A certificate the upgrade path refused; its dial error reaches the responder as text only.
+	var upgradeRejected error
+	upgradeTLS := tlsConfig
+	if provider {
+		upgradeTLS = recordingTLS(tlsConfig, urlAddr.Hostname(), &upgradeRejected)
+	}
+	// The upgrade path reports a dial error to the responder as text only: keep a refusal of the dial policy.
+	var upgradeDenied atomic.Pointer[dialpolicy.DeniedError]
+	upgradeDial := cfg.Dial
+	if upgradeDial != nil {
+		upgradeDial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := cfg.Dial(ctx, network, address)
+			if denied := dialpolicy.AsDenied(err); denied != nil {
+				upgradeDenied.Store(denied)
+			}
+			return conn, err
+		}
+	}
 	upgrading := utilnet.SetOldTransportDefaults(&http.Transport{
-		TLSClientConfig: tlsConfig,
-		DialContext:     cfg.Dial,
+		TLSClientConfig: upgradeTLS,
+		DialContext:     upgradeDial,
+		Proxy:           cfg.Proxy,
 	})
 	proxy.UpgradeTransport = apiproxy.NewUpgradeRequestRoundTripper(
 		upgrading,
@@ -312,6 +349,19 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 	proxy.Transport = rt
 	proxy.FlushInterval = defaultFlushInterval
 	proxy.Responder = ErrorResponderFunc(func(w http.ResponseWriter, req *http.Request, err error) {
+		denied := dialpolicy.AsDenied(err)
+		if denied == nil {
+			denied = upgradeDenied.Load()
+		}
+		if denied != nil {
+			klog.InfoS("Refused a spoke dial", "cluster", cluster.Name, "host", denied.Host, "address", denied.Address,
+				"policy", denied.Policy, "range", denied.Range)
+			p.responder.Error(denied.Status(cluster.Name))
+			return
+		}
+		if provider && (upgradeRejected != nil || certificateFailure(err)) {
+			err = certificateRejected(req.Context(), cluster, err)
+		}
 		p.responder.Error(err)
 	})
 	proxy.ServeHTTP(writer, newReq)

@@ -1,6 +1,10 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
+  {{- with .Values.commonLabels }}
+  labels:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   name: open-cluster-management:cluster-gateway:managedcluster-reader
 rules:
   - apiGroups:
@@ -47,3 +51,14 @@ rules:
       - subjectaccessreviews
     verbs:
       - "*"
+  {{- if and .Values.tls .Values.tls.autoGenerateCert }}
+  - apiGroups:
+      - apiregistration.k8s.io
+    resources:
+      - apiservices
+    resourceNames:
+      - v1alpha1.cluster.core.oam.dev
+    verbs:
+      - get
+      - update
+  {{- end }}

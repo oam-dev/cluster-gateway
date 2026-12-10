@@ -1,0 +1,40 @@
+{{- if and .Values.tls .Values.tls.autoGenerateCert }}
+# The gateway reads its own Deployment to switch the APIService to verified TLS only after its
+# rollout is complete (--cluster-gateway-deployment). Only get, and only on this Deployment.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  {{- with .Values.commonLabels }}
+  labels:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  name: cluster-gateway-deployment-reader
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - gateway-deployment
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  {{- with .Values.commonLabels }}
+  labels:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  name: cluster-gateway-deployment-reader
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cluster-gateway-deployment-reader
+subjects:
+  - kind: ServiceAccount
+    name: cluster-gateway
+    namespace: {{ .Release.Namespace }}
+{{- end }}

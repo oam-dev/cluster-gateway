@@ -70,6 +70,10 @@ jobs:
           ls -la $KUBEBUILDER_ASSETS
       - name: Run Make test
         run: make test
+      - name: Set up Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Run the chart specs
+        run: make test-chart
       - name: Upload coverage report
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:

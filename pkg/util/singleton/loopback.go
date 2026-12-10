@@ -39,6 +39,11 @@ var clusterInformer cache.SharedIndexInformer
 var clusterLister clusterv1Lister.ManagedClusterLister
 var clusterControl clusterutil.OCMClusterControl
 
+// GetSecretLister returns the Secret lister of the secret namespace, nil when the SecretCache gate is off.
+func GetSecretLister() corev1lister.SecretLister {
+	return secretLister
+}
+
 func GetSecretControl() cert.SecretControl {
 	return secretControl
 }

@@ -36,6 +36,8 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpoint":                                 schema_pkg_apis_cluster_v1alpha1_ClusterEndpoint(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpointConst":                            schema_pkg_apis_cluster_v1alpha1_ClusterEndpointConst(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGateway":                                  schema_pkg_apis_cluster_v1alpha1_ClusterGateway(ref),
+		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGatewayCloudIssue":                        schema_pkg_apis_cluster_v1alpha1_ClusterGatewayCloudIssue(ref),
+		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGatewayCloudStatus":                       schema_pkg_apis_cluster_v1alpha1_ClusterGatewayCloudStatus(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGatewayList":                              schema_pkg_apis_cluster_v1alpha1_ClusterGatewayList(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGatewayProxyConfiguration":                schema_pkg_apis_cluster_v1alpha1_ClusterGatewayProxyConfiguration(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGatewayProxyConfigurationSpec":            schema_pkg_apis_cluster_v1alpha1_ClusterGatewayProxyConfigurationSpec(ref),
@@ -365,6 +367,93 @@ func schema_pkg_apis_cluster_v1alpha1_ClusterGateway(ref common.ReferenceCallbac
 	}
 }
 
+func schema_pkg_apis_cluster_v1alpha1_ClusterGatewayCloudIssue(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ClusterGatewayCloudIssue is one issue the cloud reports for a cluster's control plane.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"code": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"message": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Message is cut to 256 characters.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"severity": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Severity is Error or Warning.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"code", "message", "severity"},
+			},
+		},
+	}
+}
+
+func schema_pkg_apis_cluster_v1alpha1_ClusterGatewayCloudStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ClusterGatewayCloudStatus is the cloud's view of a cluster's control plane.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase is one of Ready, Updating, Degraded, Unavailable or Unknown.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"version": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Version is the control plane's version as the cloud reports it.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"issues": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Issues the cloud reports for the control plane, at most 20.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref("github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGatewayCloudIssue"),
+									},
+								},
+							},
+						},
+					},
+					"observedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ObservedAt is when the cloud observed this status.",
+							Ref:         ref(v1.Time{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"phase"},
+			},
+		},
+		Dependencies: []string{
+			"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGatewayCloudIssue", v1.Time{}.OpenAPIModelName()},
+	}
+}
+
 func schema_pkg_apis_cluster_v1alpha1_ClusterGatewayList(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -557,10 +646,18 @@ func schema_pkg_apis_cluster_v1alpha1_ClusterGatewayStatus(ref common.ReferenceC
 							Format:      "",
 						},
 					},
+					"cloud": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Cloud is the cloud's view of the control plane of a cluster of the credential type Provider, as last described by its provider. It is absent while the gateway holds no description of the cluster.",
+							Ref:         ref("github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGatewayCloudStatus"),
+						},
+					},
 				},
 				Required: []string{"healthy"},
 			},
 		},
+		Dependencies: []string{
+			"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGatewayCloudStatus"},
 	}
 }
 

@@ -5,8 +5,16 @@ tag:
 
 # Number of replicas
 replicas: 1
+# Labels added to every rendered object and to the pod template, never to a selector.
+# The Deployment and its pods keep app: gateway, which the selectors use.
+commonLabels: {}
 # A secured namespace for reading cluster secrets
 secretNamespace: open-cluster-management-credentials
+# Create secretNamespace. Set false only for a namespace that something else manages, such as
+# vela-system; on an existing release that makes Helm delete the Namespace it created before
+createSecretNamespace: true
+# --spoke-dial-policy: none, metadata or private. Empty leaves the flag out, so the gateway default (none) applies.
+spokeDialPolicy: ""
 
 ocmIntegration:
   enabled: false
@@ -19,3 +27,21 @@ ocmIntegration:
 featureGate:
   healthiness: false
   secretCache: false
+  # Serve the Provider credential type; also grants the token request RBAC it needs
+  clusterCredentialProviders: false
+
+# Hub defaults for Provider clusters, as Go durations. Unset values leave the gateway's
+# built-in defaults; the annotations on a cluster Secret override them per cluster.
+clusterCredentialProviders:
+  # Renews a credential at this interval, at most at 80% of its life (built-in: 80% of its life)
+  tokenRefreshInterval:
+  # Asks the provider again for the endpoint, the CA and the cloud status, at least 30s (built-in: 5m)
+  describeInterval:
+  # Keeps trusting a CA the provider stopped returning for this long; 0 drops it at once (built-in: 168h)
+  caRetention:
+
+tls:
+  # The gateway creates and renews its own serving certificate and sets the caBundle of its APIService
+  autoGenerateCert: true
+  # Bare secret name (not namespaced). The chart creates it empty in secretNamespace; the gateway fills it.
+  secretName: cluster-gateway-tls

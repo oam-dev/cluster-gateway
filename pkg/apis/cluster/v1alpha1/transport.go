@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 	k8snet "k8s.io/apimachinery/pkg/util/net"
 	restclient "k8s.io/client-go/rest"
+	"k8s.io/client-go/transport"
 	konnectivity "sigs.k8s.io/apiserver-network-proxy/konnectivity-client/pkg/client"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/util"
 
@@ -44,6 +45,11 @@ var DialerGetter = func(ctx context.Context) (k8snet.DialFunc, error) {
 	}
 	return dialerTunnel.DialContext, nil
 }
+
+// SpokeDialHolder dials the spoke of a cluster with a Const endpoint under --spoke-dial-policy. The server binary
+// sets it before it serves; nil (policy none) leaves client-go's dialer. One holder for all clusters keeps the
+// client-go transport cache key stable, so connections are reused.
+var SpokeDialHolder *transport.DialHolder
 
 func NewConfigFromCluster(ctx context.Context, c *ClusterGateway) (*restclient.Config, error) {
 	cfg := &restclient.Config{
@@ -83,6 +89,11 @@ func NewConfigFromCluster(ctx context.Context, c *ClusterGateway) (*restclient.C
 			}
 			cfg.Proxy = http.ProxyURL(_url)
 		}
+		// The checked dialer of --spoke-dial-policy, also for the proxy-url hop and for upgrades.
+		// A Provider cluster replaces it with its own dialer below.
+		if SpokeDialHolder != nil {
+			cfg.Dial = SpokeDialHolder.Dial
+		}
 	case ClusterEndpointTypeClusterProxy:
 		cfg.Host = c.Name // the same as the cluster name
 		cfg.Insecure = true
@@ -111,6 +122,19 @@ func NewConfigFromCluster(ctx context.Context, c *ClusterGateway) (*restclient.C
 	case CredentialTypeX509Certificate:
 		cfg.CertData = c.Spec.Access.Credential.X509.Certificate
 		cfg.KeyData = c.Spec.Access.Credential.X509.PrivateKey
+
+	case CredentialTypeProvider:
+		if len(cfg.CAData) == 0 {
+			return nil, errors.Errorf("cluster %s: the credential type Provider requires a CA", c.Name)
+		}
+		cfg.Insecure = false
+		cfg.BearerToken = c.Spec.Access.Credential.ServiceAccountToken
+		if x := c.Spec.Access.Credential.X509; x != nil {
+			cfg.CertData, cfg.KeyData = x.Certificate, x.PrivateKey
+		}
+		cfg.Dial = dialProvider
+		// never through a proxy from the environment: the proxy would resolve the spoke's name, past dialProvider
+		cfg.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
 	}
 	return cfg, nil
 }

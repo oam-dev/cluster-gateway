@@ -10,6 +10,9 @@ WORKDIR /workspace
 # Copy the Go Modules manifests
 COPY go.mod go.mod
 COPY go.sum go.sum
+# The manifests of the SDK module the root go.mod replaces with a local path
+COPY credential-providers/go.mod credential-providers/go.mod
+COPY credential-providers/go.sum credential-providers/go.sum
 # cache deps before building and copying source so that we don't need to re-download as much
 # and so that source changes don't invalidate our downloaded layer
 RUN go mod download
@@ -18,6 +21,7 @@ RUN go mod download
 COPY cmd/ cmd/
 COPY pkg/ pkg/
 COPY hack/ hack/
+COPY credential-providers/ credential-providers/
 
 # Build
 RUN CGO_ENABLED=0 \

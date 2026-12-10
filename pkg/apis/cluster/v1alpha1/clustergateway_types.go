@@ -82,6 +82,11 @@ const (
 	// accessing the cluster. The generated credential can be either a service
 	// account token or X509 certificate and key.
 	CredentialTypeDynamic CredentialType = "Dynamic"
+	// CredentialTypeProvider means that a registered credential provider
+	// returns the endpoint, the CA and a short-lived credential of the
+	// cluster. The gateway caches them in memory for the requests that
+	// follow, fetches them again as they age, and never persists them.
+	CredentialTypeProvider CredentialType = "Provider"
 )
 
 type ClusterEndpointType string
@@ -190,4 +195,33 @@ type ClusterGatewayStatus struct {
 	Healthy bool `json:"healthy"`
 	// HealthyReason is the reason explaining the cluster's healthiness.
 	HealthyReason HealthyReasonType `json:"healthyReason,omitempty"`
+	// Cloud is the cloud's view of the control plane of a cluster of the
+	// credential type Provider, as last described by its provider. It is
+	// absent while the gateway holds no description of the cluster.
+	// +optional
+	Cloud *ClusterGatewayCloudStatus `json:"cloud,omitempty"`
+}
+
+// ClusterGatewayCloudStatus is the cloud's view of a cluster's control plane.
+type ClusterGatewayCloudStatus struct {
+	// Phase is one of Ready, Updating, Degraded, Unavailable or Unknown.
+	Phase string `json:"phase"`
+	// Version is the control plane's version as the cloud reports it.
+	// +optional
+	Version string `json:"version,omitempty"`
+	// Issues the cloud reports for the control plane, at most 20.
+	// +optional
+	Issues []ClusterGatewayCloudIssue `json:"issues,omitempty"`
+	// ObservedAt is when the cloud observed this status.
+	// +optional
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
+}
+
+// ClusterGatewayCloudIssue is one issue the cloud reports for a cluster's control plane.
+type ClusterGatewayCloudIssue struct {
+	Code string `json:"code"`
+	// Message is cut to 256 characters.
+	Message string `json:"message"`
+	// Severity is Error or Warning.
+	Severity string `json:"severity"`
 }
