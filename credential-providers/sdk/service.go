@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -26,7 +25,8 @@ type serviceConfig struct {
 	Logger        *slog.Logger
 }
 
-// service checks every call (leader, caller, config, Authorize) before it reaches the cache or the provider.
+// service checks every call (caller, config, Authorize) before it reaches the cache or the provider.
+// Every pod serves and keeps its own caches: an entry depends only on the call, never on which pod answers.
 type service struct {
 	v1alpha1.UnimplementedCredentialProviderServer
 	provider  Provider
@@ -34,7 +34,6 @@ type service struct {
 	validator *schema.Validator
 	clock     clock.Clock
 	log       *slog.Logger
-	leading   atomic.Bool
 	creds     *cache.Credentials[Credential]
 	descs     *cache.Descriptions[ClusterDescription]
 }
@@ -53,14 +52,6 @@ func newService(c serviceConfig) *service {
 		}),
 		descs: cache.NewDescriptions[ClusterDescription](c.Clock),
 	}
-}
-
-// setLeading switches serving on or off and clears both caches on every transition, so an entry
-// stored by a fetch still running when leadership was lost is never served in a later term.
-func (s *service) setLeading(leading bool) {
-	s.leading.Store(leading)
-	s.creds.Clear()
-	s.descs.Clear()
 }
 
 func (s *service) GetCredential(ctx context.Context, r *v1alpha1.CredentialRequest) (_ *v1alpha1.Credential, err error) {
@@ -153,12 +144,9 @@ func truncate(v string) string {
 	return v
 }
 
-// check runs the leader, caller and config checks. It returns the context to pass on, with the
+// check runs the caller and config checks. It returns the context to pass on, with the
 // caller's metadata (and so its bearer token) removed, or a gRPC status error.
 func (s *service) check(ctx context.Context, c *call, configJSON []byte, fields ...any) (context.Context, error) {
-	if !s.leading.Load() {
-		return nil, status.Error(codes.Unavailable, "not the leader")
-	}
 	if err := s.authn.Authenticate(ctx); err != nil {
 		return nil, err
 	}

@@ -11,6 +11,8 @@ import (
 	. "github.com/onsi/gomega"
 )
 
+const host = "credential-provider-aws.vela-system.svc"
+
 func TestServingCert(t *testing.T) {
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "ServingCert Suite")

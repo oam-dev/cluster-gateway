@@ -81,6 +81,9 @@ func (s *fromFiles) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, erro
 	return s.cert, nil
 }
 
+// Ready is true: NewFromFiles fails unless the files hold a certificate.
+func (s *fromFiles) Ready() bool { return true }
+
 func (s *fromFiles) CAPEM() []byte {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

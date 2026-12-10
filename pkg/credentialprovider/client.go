@@ -23,6 +23,10 @@ import (
 // callTimeout bounds each provider call and each shared round of work.
 const callTimeout = 10 * time.Second
 
+// retireAfter is how long a replaced connection stays open for the calls still running on it.
+// A variable so specs can shorten it.
+var retireAfter = callTimeout
+
 // connectParams caps the reconnect backoff at 5 seconds (gRPC's default goes up to 2 minutes), so a provider
 // that is back is used soon.
 var connectParams = grpc.ConnectParams{
@@ -31,6 +35,7 @@ var connectParams = grpc.ConnectParams{
 }
 
 // clients keeps one gRPC connection per provider, rebuilt when a newer registration has another endpoint or CA.
+// The replaced connection is closed after retireAfter, not at once.
 type clients struct {
 	mu      sync.Mutex
 	conns   map[string]*providerConn
@@ -72,9 +77,12 @@ func (c *clients) get(provider string, reg *registration) (*grpc.ClientConn, *Er
 	if !pool.AppendCertsFromPEM(reg.ca) {
 		return nil, notRegistered("CA holds no PEM certificate")
 	}
-	// Checked before the old connection is closed, so a malformed newer registration leaves it in place.
+	// Checked before the old connection is replaced, so a malformed newer registration leaves it in place.
+	// The old connection (a new endpoint or CA bundle, for example a step of a provider CA change) is
+	// closed only after retireAfter, as reset does, so the calls still running on it finish.
 	if pc := c.conns[provider]; pc != nil {
-		_ = pc.cc.Close() // calls still running on the old connection fail as Canceled
+		old := pc.cc
+		time.AfterFunc(retireAfter, func() { _ = old.Close() })
 		delete(c.conns, provider)
 	}
 	cc, err := grpc.NewClient(reg.endpoint, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
@@ -90,7 +98,8 @@ func (c *clients) get(provider string, reg *registration) (*grpc.ClientConn, *Er
 }
 
 // reset forgets the provider's connection if it still is cc and is Ready, so the next call dials again through
-// the Service: a provider pod that lost leadership answers UNAVAILABLE but keeps its connections open. A
+// the Service: one connection reaches one provider pod, and a pod whose cloud is unavailable answers UNAVAILABLE
+// but keeps its connections open, while another pod behind the Service may answer. A
 // connection that is not Ready already redials under backoff. At most one reset per provider per firstBackoff,
 // and the old connection is closed only after callTimeout, so the calls still running on it can finish.
 func (c *clients) reset(provider string, cc *grpc.ClientConn) {
@@ -105,7 +114,7 @@ func (c *clients) reset(provider string, cc *grpc.ClientConn) {
 	}
 	c.resetAt[provider] = now
 	delete(c.conns, provider)
-	time.AfterFunc(callTimeout, func() { _ = cc.Close() })
+	time.AfterFunc(retireAfter, func() { _ = cc.Close() })
 }
 
 // callContext carries the bearer token and the call deadline.

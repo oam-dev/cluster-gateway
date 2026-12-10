@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/leader"
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/servingcert"
 )
 
 // ProtocolVersion is the credential provider protocol version this SDK serves.
@@ -30,12 +32,16 @@ type Options struct {
 	Name                      string
 	Namespace                 string // default: the pod's service account namespace
 	AllowedCaller             string
-	ListenAddress             string // default ":8443"
-	HealthListenAddress       string // default ":8081"
-	AdvertiseAddress          string // default "credential-provider-<Name>.<Namespace>.svc:8443"
-	DeploymentName            string // default from env DEPLOYMENT_NAME
-	Identity                  string // default from env POD_NAME, then os.Hostname()
-	CertFile, KeyFile, CAFile string
+	ListenAddress             string        // default ":8443"
+	HealthListenAddress       string        // default ":8081"
+	AdvertiseAddress          string        // default "credential-provider-<Name>.<Namespace>.svc:8443"
+	DeploymentName            string        // default from env DEPLOYMENT_NAME
+	Identity                  string        // default from env POD_NAME, then os.Hostname()
+	CertFile, KeyFile, CAFile string        // serve this certificate; else the Secret CertSecretName
+	CertSecretName            string        // default "credential-provider-<Name>-serving-cert"
+	CertLifetime              time.Duration // of a certificate in CertSecretName; default 1 year
+	CALifetime                time.Duration // of a CA in CertSecretName; default 10 years
+	ShutdownDelay             time.Duration // default 5s; how long a stopping pod still serves before GOAWAY
 	LeaseDuration             time.Duration // default 15s
 	RenewDeadline             time.Duration // default 10s
 	RetryPeriod               time.Duration // default 2s
@@ -62,6 +68,10 @@ func BindFlags(fs *pflag.FlagSet, o *Options) {
 	fs.StringVar(&o.CertFile, "tls-cert-file", o.CertFile, "serving certificate file; set with --tls-key-file and --tls-ca-file, else a self-signed certificate is used")
 	fs.StringVar(&o.KeyFile, "tls-key-file", o.KeyFile, "serving key file")
 	fs.StringVar(&o.CAFile, "tls-ca-file", o.CAFile, "CA file clients must trust")
+	fs.StringVar(&o.CertSecretName, "serving-cert-secret", o.CertSecretName, "Secret that holds the serving certificate when no --tls-cert-file is set; the leader keeps it valid (default \"credential-provider-<name>-serving-cert\")")
+	fs.DurationVar(&o.CertLifetime, "serving-cert-validity", o.CertLifetime, "validity of a serving certificate the leader issues (default 8760h)")
+	fs.DurationVar(&o.CALifetime, "ca-validity", o.CALifetime, "validity of a CA the leader creates (default 87600h)")
+	fs.DurationVar(&o.ShutdownDelay, "shutdown-delay", o.ShutdownDelay, "how long a stopping pod keeps serving, reported NOT_SERVING, before it closes its connections (default 5s)")
 	fs.DurationVar(&o.LeaseDuration, "leader-elect-lease-duration", o.LeaseDuration, "leader Lease duration (default 15s)")
 	fs.DurationVar(&o.RenewDeadline, "leader-elect-renew-deadline", o.RenewDeadline, "leader renew deadline (default 10s)")
 	fs.DurationVar(&o.RetryPeriod, "leader-elect-retry-period", o.RetryPeriod, "leader retry period (default 2s)")
@@ -82,6 +92,12 @@ func (o *Options) setDefaults() {
 	}
 	if o.AdvertiseAddress == "" {
 		o.AdvertiseAddress = fmt.Sprintf("credential-provider-%s.%s.svc:8443", o.Name, o.Namespace)
+	}
+	if o.CertSecretName == "" {
+		o.CertSecretName = fmt.Sprintf("credential-provider-%s-serving-cert", o.Name)
+	}
+	if o.ShutdownDelay == 0 {
+		o.ShutdownDelay = 5 * time.Second
 	}
 	if o.DeploymentName == "" {
 		o.DeploymentName = os.Getenv("DEPLOYMENT_NAME")
@@ -109,6 +125,26 @@ func (o *Options) setDefaults() {
 	}
 	if o.Logger == nil {
 		o.Logger = slog.Default()
+	}
+}
+
+// certHosts are the names a certificate in CertSecretName is issued for: the host of
+// AdvertiseAddress and the names of the Service credential-provider-<Name>.
+func (o *Options) certHosts() []string {
+	svc := "credential-provider-" + o.Name
+	hosts := []string{svc + "." + o.Namespace + ".svc", svc, svc + "." + o.Namespace, svc + "." + o.Namespace + ".svc.cluster.local"}
+	if host, _, err := net.SplitHostPort(o.AdvertiseAddress); err == nil && host != "" && !slices.Contains(hosts, host) {
+		hosts = append([]string{host}, hosts...)
+	}
+	return hosts
+}
+
+// manageConfig configures the serving certificate Secret CertSecretName.
+func (o *Options) manageConfig() servingcert.ManageConfig {
+	return servingcert.ManageConfig{
+		Client: o.KubeClient, Namespace: o.Namespace, Name: o.CertSecretName,
+		Hosts: o.certHosts(), Lifetimes: servingcert.Lifetimes{Cert: o.CertLifetime, CA: o.CALifetime},
+		Clock: o.Clock, Logger: o.Logger, RetryPeriod: o.RetryPeriod,
 	}
 }
 
@@ -141,6 +177,17 @@ func (o *Options) validate() error {
 	allTLS := o.CertFile != "" && o.KeyFile != "" && o.CAFile != ""
 	if anyTLS && !allTLS {
 		errs = append(errs, errors.New("CertFile, KeyFile and CAFile must be set together"))
+	}
+	if !anyTLS {
+		for _, msg := range validation.IsDNS1123Subdomain(o.CertSecretName) {
+			errs = append(errs, fmt.Errorf("CertSecretName %q: %s", o.CertSecretName, msg))
+		}
+		if err := (servingcert.Lifetimes{Cert: o.CertLifetime, CA: o.CALifetime}).Validate(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if o.ShutdownDelay < 0 {
+		errs = append(errs, fmt.Errorf("ShutdownDelay %s must not be negative", o.ShutdownDelay))
 	}
 	for _, k := range []string{
 		registration.KeyEndpoint, registration.KeyCA, registration.KeyProtocolVersions, registration.KeyCapabilities, registration.KeySchema,

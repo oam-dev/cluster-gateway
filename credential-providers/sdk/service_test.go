@@ -89,7 +89,6 @@ var _ = Describe("Service", func() {
 			Clock:         clk,
 			Logger:        slog.New(slog.NewTextHandler(logs, nil)),
 		})
-		s.setLeading(true)
 		return s
 	}
 
@@ -129,13 +128,11 @@ var _ = Describe("Service", func() {
 		svc = newSvc(provider)
 	})
 
-	It("refuses with Unavailable when not leading and creates no TokenReview", func() {
-		svc.setLeading(false)
-		_, err := svc.GetCredential(ctx, credReq())
-		expectCode(err, codes.Unavailable)
-		_, err = svc.DescribeCluster(ctx, &v1alpha1.DescribeClusterRequest{Cluster: "spoke-1", ConfigJson: config})
-		expectCode(err, codes.Unavailable)
-		Expect(reviews).To(BeZero())
+	It("serves without any leader state: every pod answers", func() {
+		c, err := svc.GetCredential(ctx, credReq())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.GetToken()).To(Equal(testToken))
+		Expect(reviews).To(Equal(1))
 	})
 
 	It("refuses a caller without a token and does not call the provider", func() {
@@ -191,7 +188,6 @@ var _ = Describe("Service", func() {
 				Expect(line).NotTo(ContainSubstring(key))
 			}
 		},
-		Entry("not leading", func() context.Context { svc.setLeading(false); return ctx }, "Unavailable", `error="not the leader"`),
 		Entry("no token", context.Background, "Unauthenticated", `error="expected exactly one authorization header"`),
 	)
 
@@ -334,41 +330,6 @@ var _ = Describe("Service", func() {
 		c, err := svc.GetCredential(ctx, credReq())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(c.GetToken()).To(Equal(testToken))
-	})
-
-	It("clears the caches when leadership is lost", func() {
-		_, err := svc.GetCredential(ctx, credReq())
-		Expect(err).NotTo(HaveOccurred())
-		svc.setLeading(false)
-		svc.setLeading(true)
-		_, err = svc.GetCredential(ctx, credReq())
-		Expect(err).NotTo(HaveOccurred())
-		Expect(provider.getCalls).To(Equal(2))
-	})
-
-	It("does not serve a credential stored by a fetch that was running when leadership was lost", func() {
-		entered, release := make(chan struct{}), make(chan struct{})
-		good := provider.getCredential
-		provider.getCredential = func(c context.Context, r CredentialRequest) (Credential, error) {
-			close(entered)
-			<-release
-			return good(c, r)
-		}
-		done := make(chan error, 1)
-		go func() {
-			_, err := svc.GetCredential(ctx, credReq())
-			done <- err
-		}()
-		Eventually(entered).Should(BeClosed())
-		svc.setLeading(false)
-		close(release)
-		Eventually(done).Should(Receive(Not(HaveOccurred())))
-
-		provider.getCredential = good
-		svc.setLeading(true)
-		_, err := svc.GetCredential(ctx, credReq())
-		Expect(err).NotTo(HaveOccurred())
-		Expect(provider.getCalls).To(Equal(2))
 	})
 
 	Context("when the cached credential is past half its life", func() {

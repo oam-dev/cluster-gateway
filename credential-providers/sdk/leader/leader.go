@@ -38,7 +38,7 @@ type Config struct {
 	RetryPeriod   time.Duration
 	// OnStarted runs when this process becomes leader. Its ctx ends when leadership ends.
 	OnStarted func(ctx context.Context)
-	// OnStopped runs when leadership ends, before the next attempt to acquire.
+	// OnStopped, if set, runs when leadership ends, before the next attempt to acquire.
 	OnStopped func()
 }
 
@@ -133,7 +133,9 @@ func runOnce(ctx context.Context, c Config) error {
 	mu.Unlock()
 	if wasLeader {
 		<-stopped
-		c.OnStopped()
+		if c.OnStopped != nil {
+			c.OnStopped()
+		}
 	}
 	return nil
 }

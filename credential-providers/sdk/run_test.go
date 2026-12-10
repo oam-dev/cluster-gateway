@@ -161,7 +161,7 @@ func newRunClient() *fake.Clientset {
 // allowedActions are the only Kubernetes verbs the SDK may use, by resource.
 var allowedActions = map[string][]string{
 	"tokenreviews": {"create"},
-	"secrets":      {"get", "create", "update"},
+	"secrets":      {"get", "list", "watch", "create", "update"},
 	"deployments":  {"get"},
 	"leases":       {"get", "create", "update"},
 }
@@ -179,6 +179,32 @@ func runOptions(client *fake.Clientset, identity string) Options {
 		HealthCheckInterval: 50 * time.Millisecond,
 		KubeClient:          client,
 		Logger:              slog.New(slog.DiscardHandler),
+		ShutdownDelay:       time.Millisecond,
+	}
+}
+
+// holdLease makes another identity hold the provider's Lease for a minute.
+func holdLease(client *fake.Clientset) {
+	GinkgoHelper()
+	now := metav1.NewMicroTime(time.Now())
+	_, err := client.CoordinationV1().Leases(runNamespace).Create(context.Background(), &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "credential-provider-" + runName, Namespace: runNamespace},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity: ptr.To("other"), LeaseDurationSeconds: ptr.To[int32](60),
+			AcquireTime: &now, RenewTime: &now,
+		},
+	}, metav1.CreateOptions{})
+	Expect(err).NotTo(HaveOccurred())
+}
+
+// certSecret returns the data of the serving certificate Secret, or nil while it does not exist.
+func certSecret(client *fake.Clientset) func() map[string][]byte {
+	return func() map[string][]byte {
+		s, err := client.CoreV1().Secrets(runNamespace).Get(context.Background(), "credential-provider-"+runName+"-serving-cert", metav1.GetOptions{})
+		if err != nil {
+			return nil
+		}
+		return s.Data
 	}
 }
 
@@ -322,17 +348,7 @@ var _ = Describe("Run", func() {
 		Expect(err).To(MatchError(context.DeadlineExceeded), "nobody accepts on the listener")
 	})
 
-	It("stops serving at once on Lease loss while Check is blocked", func() {
-		var calls atomic.Int32
-		release := make(chan struct{})
-		checkReturned := make(chan struct{})
-		p := &runProvider{check: func(context.Context) error {
-			if calls.Add(1) == 2 {
-				defer close(checkReturned)
-				<-release // ignores ctx on purpose
-			}
-			return nil
-		}}
+	It("keeps serving when it loses the Lease", func() {
 		var failUpdates atomic.Bool
 		client.PrependReactor("update", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
 			if failUpdates.Load() {
@@ -340,35 +356,18 @@ var _ = Describe("Run", func() {
 			}
 			return false, nil, nil
 		})
-
 		o := runOptions(client, "a")
-		in := startRun(p, o)
-		// Runs before the instance stops (LIFO): lets the Lease release succeed and frees the Check.
-		DeferCleanup(func() {
-			failUpdates.Store(false)
-			select {
-			case <-release:
-			default:
-				close(release)
-			}
-		})
+		in := startRun(&runProvider{}, o)
+		DeferCleanup(func() { failUpdates.Store(false) }) // runs first (LIFO): the Lease release can succeed
 		health := healthOf(dial(in.healthLis, insecure.NewCredentials()))
 		Eventually(health).Should(HaveEach(serving))
 		conn := dial(in.lis, tlsCreds(registeredCA(client)()))
-		Eventually(calls.Load).Should(BeNumerically(">=", 2))
 
 		failUpdates.Store(true)
-		within := o.RenewDeadline + 2*o.RetryPeriod + 300*time.Millisecond
-		Eventually(health).WithTimeout(within).Should(HaveEach(notServing))
-		_, err := getCredential(conn)
-		Expect(status.Code(err)).To(Equal(codes.Unavailable))
-		Expect(checkReturned).NotTo(BeClosed(), "Check is still blocked")
-
-		close(release)
-		Eventually(checkReturned).Should(BeClosed())
-		Consistently(health, 300*time.Millisecond).Should(HaveEach(notServing))
-		_, err = getCredential(conn)
-		Expect(status.Code(err)).To(Equal(codes.Unavailable))
+		Consistently(health, o.RenewDeadline+3*o.RetryPeriod+300*time.Millisecond).Should(HaveEach(serving))
+		cred, err := getCredential(conn)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cred.GetToken()).To(Equal(testToken))
 	})
 
 	Context("when Check does not return", func() {
@@ -392,7 +391,7 @@ var _ = Describe("Run", func() {
 			Eventually(registrationData(client)).ShouldNot(BeNil())
 			Eventually(logs.String).WithTimeout(o.HealthCheckInterval + time.Second).Should(ContainSubstring("health check timed out"))
 			Expect(healthOf(dial(in.healthLis, insecure.NewCredentials()))()).To(HaveEach(notServing))
-			// The term went on past the hung Check: this pod leads and answers.
+			// A pod answers whatever its health check says.
 			cred, err := getCredential(dial(in.lis, tlsCreds(registeredCA(client)())))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cred.GetToken()).To(Equal(testToken))
@@ -452,7 +451,7 @@ var _ = Describe("Run", func() {
 		Expect(registrationData(client)()).To(HaveKeyWithValue(registration.KeyCapabilities, []byte("credential,describe")))
 	})
 
-	It("writes the registration Secret before reporting SERVING", func() {
+	It("registers before the health check passes, and reports SERVING once it does", func() {
 		release := make(chan struct{})
 		p := &runProvider{check: func(ctx context.Context) error {
 			select {
@@ -505,42 +504,103 @@ var _ = Describe("Run", func() {
 		Eventually(secure).Should(HaveEach(serving))
 	})
 
-	It("stays on standby while another identity holds the Lease", func() {
-		now := metav1.NewMicroTime(time.Now())
-		_, err := client.CoordinationV1().Leases(runNamespace).Create(context.Background(), &coordinationv1.Lease{
-			ObjectMeta: metav1.ObjectMeta{Name: "credential-provider-" + runName, Namespace: runNamespace},
-			Spec: coordinationv1.LeaseSpec{
-				HolderIdentity: ptr.To("other"), LeaseDurationSeconds: ptr.To[int32](60),
-				AcquireTime: &now, RenewTime: &now,
-			},
-		}, metav1.CreateOptions{})
-		Expect(err).NotTo(HaveOccurred())
-
+	It("fills an empty certificate Secret on standby and serves it, but does not register", func() {
+		holdLease(client)
 		in := startRun(&runProvider{}, runOptions(client, "a"))
-		health := healthOf(dial(in.healthLis, insecure.NewCredentials()))
-		Eventually(health).Should(HaveEach(notServing))
-		Consistently(health, time.Second).Should(HaveEach(notServing))
-		_, err = getCredential(dial(in.lis, tlsCreds(nil)))
-		Expect(status.Code(err)).To(Equal(codes.Unavailable))
-		Expect(registrationData(client)()).To(BeNil())
-	})
-
-	It("fails over to the other instance when the leader stops", func() {
-		a := startRun(&runProvider{}, runOptions(client, "a"))
-		Eventually(healthOf(dial(a.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
-		caA := registeredCA(client)()
-
-		b := startRun(&runProvider{}, runOptions(client, "b"))
-		bHealth := healthOf(dial(b.healthLis, insecure.NewCredentials()))
-		Eventually(bHealth).Should(HaveEach(notServing))
-
-		a.stop()
-		Eventually(bHealth).WithTimeout(3 * time.Second).Should(HaveEach(serving))
-		caB := registeredCA(client)()
-		Expect(caB).NotTo(Equal(caA))
-		cred, err := getCredential(dial(b.lis, tlsCreds(caB)))
+		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		Expect(certSecret(client)()).To(HaveKey("tls.crt"))
+		Consistently(registrationData(client), 500*time.Millisecond).Should(BeNil(), "a standby does not register")
+		cred, err := getCredential(dial(in.lis, tlsCreds(certSecret(client)()["ca.crt"])))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cred.GetToken()).To(Equal(testToken))
+	})
+
+	It("reports NOT_SERVING while no serving certificate can be loaded", func() {
+		holdLease(client)
+		client.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("create refused")
+		})
+		in := startRun(&runProvider{}, runOptions(client, "a"))
+		Consistently(healthOf(dial(in.healthLis, insecure.NewCredentials())), 500*time.Millisecond).Should(HaveEach(notServing))
+	})
+
+	It("serves on standby with the certificate the leader keeps", func() {
+		a := startRun(&runProvider{}, runOptions(client, "a"))
+		Eventually(healthOf(dial(a.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		ca := registeredCA(client)()
+		Expect(ca).To(Equal(certSecret(client)()["ca.crt"]))
+
+		b := startRun(&runProvider{}, runOptions(client, "b"))
+		Eventually(healthOf(dial(b.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		for _, in := range []*instance{a, b} {
+			cred, err := getCredential(dial(in.lis, tlsCreds(ca)))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cred.GetToken()).To(Equal(testToken))
+		}
+	})
+
+	It("hands the registration to the other instance with the same CA when the leader stops", func() {
+		a := startRun(&runProvider{}, runOptions(client, "a"))
+		Eventually(healthOf(dial(a.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		b := startRun(&runProvider{}, runOptions(client, "b"))
+		Eventually(healthOf(dial(b.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		ca, reg := registeredCA(client)(), registrationData(client)()
+
+		a.stop()
+		Eventually(func() string {
+			l, err := client.CoordinationV1().Leases(runNamespace).Get(context.Background(), "credential-provider-"+runName, metav1.GetOptions{})
+			if err != nil || l.Spec.HolderIdentity == nil {
+				return ""
+			}
+			return *l.Spec.HolderIdentity
+		}).WithTimeout(3 * time.Second).Should(Equal("b"))
+		Consistently(registrationData(client), 300*time.Millisecond).Should(Equal(reg), "the new leader writes the same registration")
+		cred, err := getCredential(dial(b.lis, tlsCreds(ca)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cred.GetToken()).To(Equal(testToken))
+	})
+
+	It("keeps answering for ShutdownDelay after ctx ends while it reports NOT_SERVING", func() {
+		o := runOptions(client, "a")
+		o.ShutdownDelay = time.Second
+		in := startRun(&runProvider{}, o)
+		health := healthOf(dial(in.healthLis, insecure.NewCredentials()))
+		Eventually(health).Should(HaveEach(serving))
+		conn := dial(in.lis, tlsCreds(registeredCA(client)()))
+		_, err := getCredential(conn)
+		Expect(err).NotTo(HaveOccurred())
+
+		in.cancel()
+		Eventually(health).Should(HaveEach(notServing))
+		_, err = getCredential(conn)
+		Expect(err).NotTo(HaveOccurred(), "calls still arrive while the endpoints drop the pod")
+		Expect(in.wait(3 * time.Second)).To(Succeed())
+	})
+
+	It("keeps calls working while the certificate and the CA rotate", func() {
+		o := runOptions(client, "a")
+		o.CertLifetime, o.CALifetime = 3*time.Second, 4*time.Second // stage 200ms
+		in := startRun(&runProvider{}, o)
+		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		first := registeredCA(client)()
+
+		// A new connection for every call, trusting the bundle registered at that moment, as
+		// cluster-gateway does after the registration changes.
+		deadline := time.Now().Add(6 * time.Second)
+		calls := 0
+		for time.Now().Before(deadline) {
+			conn, err := grpc.NewClient("passthrough:///bufnet",
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return in.lis.DialContext(ctx) }),
+				grpc.WithTransportCredentials(tlsCreds(registeredCA(client)())))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = getCredential(conn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(conn.Close()).To(Succeed())
+			calls++
+			time.Sleep(20 * time.Millisecond)
+		}
+		Expect(calls).To(BeNumerically(">", 50))
+		Expect(registeredCA(client)()).NotTo(Equal(first), "the CA changed during the loop")
 	})
 
 	It("reports NOT_SERVING and returns nil when ctx is cancelled", func() {

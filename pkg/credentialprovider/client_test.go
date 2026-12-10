@@ -10,6 +10,8 @@ import (
 
 var _ = Describe("clients", func() {
 	It("does not let callers holding an older and a newer registration close each other's connection", func() {
+		DeferCleanup(func(d time.Duration) { retireAfter = d }, retireAfter)
+		retireAfter = 100 * time.Millisecond
 		ca, _ := newServingPair()
 		c := newClients(time.Now)
 		older := &registration{endpoint: "127.0.0.1:1001", ca: ca, seq: 1, secretName: "r"}
@@ -29,7 +31,26 @@ var _ = Describe("clients", func() {
 		Expect(e).To(BeNil())
 		DeferCleanup(rebuilt.Close)
 		Expect(rebuilt).NotTo(BeIdenticalTo(cc))
-		Expect(cc.GetState()).To(Equal(connectivity.Shutdown))
+		Eventually(cc.GetState).Should(Equal(connectivity.Shutdown))
+	})
+
+	It("keeps the old connection open for retireAfter when the CA bundle changes, so calls on it finish", func() {
+		DeferCleanup(func(d time.Duration) { retireAfter = d }, retireAfter)
+		retireAfter = 300 * time.Millisecond
+		caA, _ := newServingPair()
+		caB, _ := newServingPair()
+		c := newClients(time.Now)
+		cc, e := c.get("fake", &registration{endpoint: "127.0.0.1:1001", ca: caA, seq: 1, secretName: "r"})
+		Expect(e).To(BeNil())
+		DeferCleanup(func() { _ = cc.Close() })
+
+		bundle := append(append([]byte{}, caA...), caB...) // step 1 of a provider CA change
+		rebuilt, e := c.get("fake", &registration{endpoint: "127.0.0.1:1001", ca: bundle, seq: 2, secretName: "r"})
+		Expect(e).To(BeNil())
+		DeferCleanup(rebuilt.Close)
+		Expect(rebuilt).NotTo(BeIdenticalTo(cc))
+		Consistently(cc.GetState, 200*time.Millisecond).ShouldNot(Equal(connectivity.Shutdown))
+		Eventually(cc.GetState).Should(Equal(connectivity.Shutdown))
 	})
 
 	It("keeps the connection when a newer registration is malformed", func() {

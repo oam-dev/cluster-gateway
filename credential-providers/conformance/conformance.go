@@ -44,6 +44,7 @@ import (
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/cache"
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/leader"
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/servingcert"
 )
 
 const (
@@ -52,6 +53,7 @@ const (
 	deploymentName     = "provider"
 	deploymentUID      = types.UID("conformance-deployment-uid")
 	serverName         = "credential-provider-conformance.conformance.svc"
+	certSecretName     = "credential-provider-conformance-serving-cert"
 	allowedCaller      = "system:serviceaccount:vela-system:cluster-gateway"
 	goodToken          = "allowed-caller-token"
 	otherCallerToken   = "other-caller-token"
@@ -139,6 +141,7 @@ func Describe(f Factory) bool {
 					Logger:              slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 					Listener:            lis,
 					HealthListener:      healthLis,
+					ShutdownDelay:       time.Millisecond,
 				})
 			}()
 			ginkgo.DeferCleanup(func() {
@@ -147,7 +150,7 @@ func Describe(f Factory) bool {
 			})
 		})
 
-		ginkgo.Context("while leading", func() {
+		ginkgo.Context("while serving", func() {
 			ginkgo.JustBeforeEach(func() {
 				Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
 				conn = dial(lis, trusting(registrationSecret(client).Data[registration.KeyCA]))
@@ -283,26 +286,8 @@ func Describe(f Factory) bool {
 		})
 
 		ginkgo.Context("registering", func() {
-			var healthAtFirstWrite chan healthpb.HealthCheckResponse_ServingStatus
-
-			ginkgo.BeforeEach(func() {
-				healthAtFirstWrite = make(chan healthpb.HealthCheckResponse_ServingStatus, 1)
-				var once sync.Once
-				for _, verb := range []string{"create", "update"} {
-					client.PrependReactor(verb, "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
-						s := action.(interface{ GetObject() runtime.Object }).GetObject().(*corev1.Secret)
-						if s.Name == registration.SecretName(providerName) {
-							once.Do(func() { healthAtFirstWrite <- health() })
-						}
-						return false, nil, nil
-					})
-				}
-			})
-
-			ginkgo.It("RegistersBeforeServing", func() {
+			ginkgo.It("RegistersServiceWithSharedCA", func() {
 				Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
-				Expect(healthAtFirstWrite).To(Receive(Equal(healthpb.HealthCheckResponse_NOT_SERVING)),
-					"health must report NOT_SERVING while the registration Secret is first written")
 				s := registrationSecret(client)
 				Expect(s.Labels).To(HaveKeyWithValue(registration.LabelProvider, providerName))
 				Expect(s.Labels).NotTo(HaveKey(registration.LabelCredentialType))
@@ -311,9 +296,14 @@ func Describe(f Factory) bool {
 				} {
 					Expect(s.Data).To(HaveKeyWithValue(k, Not(BeEmpty())))
 				}
+				Expect(s.Data).To(HaveKeyWithValue(registration.KeyEndpoint, []byte(serverName+":8443")))
 				Expect(s.OwnerReferences).To(ContainElement(SatisfyAll(
 					HaveField("Kind", "Deployment"), HaveField("Name", deploymentName), HaveField("UID", deploymentUID),
 				)))
+				// Every pod serves the certificate of the shared Secret, so the registered CA is its bundle.
+				cert, err := client.CoreV1().Secrets(namespace).Get(context.Background(), certSecretName, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(s.Data[registration.KeyCA]).To(Equal(cert.Data[servingcert.KeyCA]))
 			})
 		})
 
@@ -330,14 +320,31 @@ func Describe(f Factory) bool {
 				Expect(err).NotTo(HaveOccurred())
 			})
 
-			ginkgo.It("StandbyRefuses", func() {
-				Eventually(health).Should(Equal(healthpb.HealthCheckResponse_NOT_SERVING))
-				Consistently(health, time.Second).Should(Equal(healthpb.HealthCheckResponse_NOT_SERVING))
-				// A standby writes no registration Secret, so there is no CA to trust.
-				insecureTLS := credentials.NewTLS(&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
-				_, err := getCredential(dial(lis, insecureTLS), goodToken, h.ValidConfig)
-				Expect(status.Code(err)).To(Equal(codes.Unavailable))
-				Expect(h.Cloud.Calls()).To(BeZero())
+			ginkgo.It("StandbyFillsAnEmptyCertificateSecret", func() {
+				Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
+				cert, err := client.CoreV1().Secrets(namespace).Get(context.Background(), certSecretName, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				c, err := getCredential(dial(lis, trusting(cert.Data[servingcert.KeyCA])), goodToken, h.ValidConfig)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(c.GetToken()).NotTo(BeEmpty())
+				_, err = client.CoreV1().Secrets(namespace).Get(context.Background(), registration.SecretName(providerName), metav1.GetOptions{})
+				Expect(err).To(HaveOccurred(), "a standby writes no registration Secret")
+			})
+
+			ginkgo.It("StandbyServes", func() {
+				// What the leader would have written.
+				data, annotations, _, _, err := servingcert.Plan(nil, nil, []string{serverName}, servingcert.Lifetimes{}, time.Now())
+				Expect(err).NotTo(HaveOccurred())
+				_, err = client.CoreV1().Secrets(namespace).Create(context.Background(), &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: certSecretName, Namespace: namespace, Annotations: annotations}, Data: data,
+				}, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+
+				Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
+				c, err := getCredential(dial(lis, trusting(data[servingcert.KeyCA])), goodToken, h.ValidConfig)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(c.GetToken()).NotTo(BeEmpty())
+				Expect(h.Cloud.Calls()).To(Equal(1))
 			})
 		})
 	})
@@ -377,7 +384,7 @@ func newClient() *k8sfake.Clientset {
 // allowedActions are the only Kubernetes verbs the SDK may use, by resource.
 var allowedActions = map[string][]string{
 	"tokenreviews": {"create"},
-	"secrets":      {"get", "create", "update"},
+	"secrets":      {"get", "list", "watch", "create", "update"},
 	"deployments":  {"get"},
 	"leases":       {"get", "create", "update"},
 }

@@ -14,11 +14,11 @@ This module is the contract and the SDK for credential providers. A credential p
 | `sdk/cache` | The credential and cluster-description caches. |
 | `sdk/leader` | Leader election on a Lease. |
 | `sdk/registration` | Writes the registration Secret cluster-gateway reads. |
-| `sdk/servingcert` | The serving certificate: from files, or self-signed. |
+| `sdk/servingcert` | The serving certificate: from files, or from a Secret that the leader keeps valid and every pod reloads. |
 | `examples/fake` | A fake provider backed by an in-memory cloud. Use it as a starting point. |
 | `conformance` | Ginkgo specs that check a provider against what cluster-gateway relies on. |
 
-The packages under `sdk/` do not import `sdk` or each other. `sdk` imports all of them, and `conformance` imports `sdk/auth`, `sdk/cache`, `sdk/leader` and `sdk/registration` for its fake cluster and its checks. Nothing in the module depends on a cloud SDK. A test at the module root checks both rules.
+The packages under `sdk/` do not import `sdk` or each other. `sdk` imports all of them, and `conformance` imports `sdk/auth`, `sdk/cache`, `sdk/leader`, `sdk/registration` and `sdk/servingcert` for its fake cluster and its checks. Nothing in the module depends on a cloud SDK. A test at the module root checks both rules.
 
 ## Writing a provider
 
@@ -100,7 +100,7 @@ func main() {
 
 - **Keep secrets out of error text.** The text of an error you return goes to the caller as the gRPC status message. It must never contain a credential or a secret.
 - **Log through `slog.Default()`** or the standard `log` package. The conformance suite's log check only sees those.
-- **`HealthChecker.Check` must return within the health check interval and honour its context.** Its context ends at that deadline or when the leader term ends. A `Check` that has not returned by the deadline counts as failed: health is `NOT_SERVING`, the SDK logs `health check timed out`, and a later `Check` can recover. Its late result is ignored, but a `Check` that ignores its context keeps running, even after `Run` returns.
+- **`HealthChecker.Check` must return within the health check interval and honour its context.** Its context ends at that deadline or when `Run` stops. Every pod runs it, not only the leader. A `Check` that has not returned by the deadline counts as failed: health is `NOT_SERVING`, the SDK logs `health check timed out`, and a later `Check` can recover. Its late result is ignored, but a `Check` that ignores its context keeps running, even after `Run` returns.
 - **`Authorizer.Authorize` runs on every call**, including calls answered from the cache. An error it returns that is not marked `Unavailable` or `InvalidConfig` is a refusal: the caller gets `PermissionDenied`. A refusal on a `GetCredential` call also drops the cached credential; an `Unavailable` or `InvalidConfig` error keeps it.
 - **An unmarked error from `GetCredential` is treated as temporary.** The caller gets `Unavailable`. If a cached credential for the same cluster and config exists, it is served instead until 30 seconds before it expires.
 - **Credentials must expire, and live longer than 60 seconds,** for the conformance suite. The suite checks stale serving, which needs more than twice the SDK's 30-second stale margin.
@@ -122,11 +122,15 @@ func main() {
 | `Identity` | none | env `POD_NAME`, then the hostname | Required. The holder identity in the Lease. |
 | `CertFile` | `--tls-cert-file` | none | Serving certificate. |
 | `KeyFile` | `--tls-key-file` | none | Serving key. |
-| `CAFile` | `--tls-ca-file` | none | CA that clients must trust. Set all three TLS files or none. With none, `Run` uses a self-signed certificate for the advertise host. Files are re-read when they change. |
+| `CAFile` | `--tls-ca-file` | none | CA bundle that clients must trust. Set all three TLS files or none. With none, `Run` uses the Secret `CertSecretName`. Files are re-read when they change. |
+| `CertSecretName` | `--serving-cert-secret` | `credential-provider-<name>-serving-cert` | The Secret that holds the serving certificate when no TLS files are set. See [Serving certificate](#serving-certificate). |
+| `CertLifetime` | `--serving-cert-validity` | 8760h (1 year) | Validity of a serving certificate the leader issues. Not longer than `CALifetime`. |
+| `CALifetime` | `--ca-validity` | 87600h (10 years) | Validity of a CA the leader creates. |
+| `ShutdownDelay` | `--shutdown-delay` | 5s | How long a stopping pod keeps answering, reported `NOT_SERVING`, before it closes its connections. |
 | `LeaseDuration` | `--leader-elect-lease-duration` | 15s | At least 1s. |
 | `RenewDeadline` | `--leader-elect-renew-deadline` | 10s | Must be shorter than the lease duration. |
 | `RetryPeriod` | `--leader-elect-retry-period` | 2s | Also the retry interval for writing the registration Secret. |
-| `HealthCheckInterval` | `--health-check-interval` | 30s | How often `HealthChecker.Check` runs on the leader, and the deadline of each `Check`. |
+| `HealthCheckInterval` | `--health-check-interval` | 30s | How often `HealthChecker.Check` runs on every pod, and the deadline of each `Check`. |
 | `ExtraRegistrationData` | none | none | Extra keys for the registration Secret. The SDK's own keys are reserved. |
 
 `KubeClient`, `Clock`, `Logger`, `Listener` and `HealthListener` are seams for tests and the conformance suite. Leave them nil in production. By default the SDK uses the in-cluster Kubernetes client and logs to `slog.Default()`, the same logger the packages under `sdk/` use. To log JSON, set the default in `main`, for example `slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))`.
@@ -138,13 +142,49 @@ The provider listens on two ports:
 - The TLS port (`:8443`) serves the two RPCs and `grpc.health.v1`. cluster-gateway uses this port.
 - The plaintext port (`:8081`) serves only `grpc.health.v1`. It is for the kubelet `grpc:` probe, which cannot use TLS. It has no credential path.
 
-Only the leader of the Lease `credential-provider-<name>` serves. It first writes the registration Secret, then runs `Check`, then reports `SERVING`. A standby pod reports `NOT_SERVING` and answers the RPCs with `Unavailable`. Point the readiness probe at the plaintext port:
+Every pod serves the two RPCs. A pod reports `SERVING` when all three are true:
+
+- its gRPC server accepts connections on the TLS port;
+- its serving certificate is loaded;
+- the last `HealthChecker.Check` passed.
+
+Otherwise it reports `NOT_SERVING`. Point the readiness probe at the plaintext port, so that the Service sends calls only to pods that can serve them. Do not use this health for liveness: a cloud outage makes every pod `NOT_SERVING`, and restarting them does not help. Use a TCP check of the plaintext port instead:
 
 ```yaml
 readinessProbe:
   grpc:
     port: 8081
+livenessProbe:
+  tcpSocket:
+    port: 8081
 ```
+
+The leader of the Lease `credential-provider-<name>` does two more things: it keeps the serving certificate Secret valid, and it writes the registration Secret. A new leader writes the same registration, because the endpoint is the Service and the CA comes from the shared Secret, so a leader change does not change what cluster-gateway sees.
+
+Each pod keeps its own credential and description caches. Two pods may each call the cloud for the same cluster; the answer does not depend on which pod gives it.
+
+## Serving certificate
+
+Without TLS files, every pod serves the certificate in the Secret `credential-provider-<name>-serving-cert` and reloads it when the Secret changes, without a restart. The leader keeps it valid. A pod that finds the Secret without a certificate fills it itself, leader or not, so a new pod serves even while an older leader that does not keep the Secret still holds the Lease (during an upgrade); two pods that fill it at once conflict on its `resourceVersion`, and one certificate wins. The Secret holds:
+
+| Key | Content |
+| --- | --- |
+| `tls.crt`, `tls.key` | The serving certificate, for the advertise host and the names of the Service `credential-provider-<name>`. |
+| `ca.crt` | The trust bundle: every CA a client must trust now. The registration Secret publishes it. |
+| `ca-signing.crt`, `ca-signing.key` | The CA that signs the serving certificate. |
+| `ca-next.crt`, `ca-next.key`, `ca-previous.crt` | Only during a CA change. |
+
+The leader renews the serving certificate when two thirds of its life have passed, with the same CA, so no trust changes. It changes the CA in three steps, each one stage apart (a twentieth of the CA life, at most 10 minutes):
+
+1. A new CA joins `ca.crt`. The leader writes the new bundle to the registration Secret, and cluster-gateway trusts both CAs. The serving certificate does not change.
+2. The new CA signs a new serving certificate. Every pod loads it. The old CA stays in `ca.crt`, so a pod that still serves the old certificate stays trusted.
+3. The old CA leaves `ca.crt`.
+
+So cluster-gateway never meets a certificate from a CA that it does not trust. `ca.crt` lists its CAs oldest first, so it changes only in steps 1 and 3; each change makes cluster-gateway open a new connection. If the signing key is lost or the Secret is emptied, the leader starts again with a new CA and keeps the still valid CAs of the old bundle for one stage. Pods keep the certificate they loaded while the Secret holds no usable one.
+
+Create the Secret empty before you install, so the provider needs only `get`, `list`, `watch` and `update` on it (a missing Secret is created, which needs `create` on Secrets) (see [RBAC](#rbac)). Keep it when you uninstall the provider, or delete it to start with a new CA. The Secret holds the CA key: anyone who can read it can issue a certificate that cluster-gateway trusts for this provider.
+
+With TLS files (`--tls-cert-file`, `--tls-key-file`, `--tls-ca-file`, for example from cert-manager), every pod serves those files, and the leader registers the CA file. Mount the same Secret in every pod, and issue the certificate for the advertise host.
 
 ## Deploying
 
@@ -154,11 +194,11 @@ Set `DEPLOYMENT_NAME` and `POD_NAME` in the container, for example with the down
 
 The caller must present a service account token whose audience is `cluster-gateway.cluster.core.oam.dev/credential-provider/<name>`. The provider checks it with a TokenReview for that audience and admits only `--allowed-caller`.
 
-On shutdown the gRPC servers stop within 5 seconds. `Run` can take up to the renew deadline to return, because it hands the Lease back. Set `terminationGracePeriodSeconds` above both. The Kubernetes default of 30 seconds covers the default 10-second renew deadline.
+On shutdown a pod reports `NOT_SERVING` at once, keeps answering for `ShutdownDelay` while the Service drops it, then stops the gRPC servers within 5 seconds. Stopping sends GOAWAY, so cluster-gateway connects again through the Service and reaches another pod. `Run` can take up to the renew deadline more to return, because the leader hands the Lease back. Set `terminationGracePeriodSeconds` above the sum. The Kubernetes default of 30 seconds covers the default 10-second renew deadline.
 
 ### RBAC
 
-The SDK needs only these permissions. This example is for a provider named `fake` in `vela-system`, with the service account `fake-provider`. `create` cannot be limited to a resource name, so the create rules have no `resourceNames`.
+The SDK needs only these permissions. This example is for a provider named `fake` in `vela-system`, with the service account `fake-provider`. `create` cannot be limited to a resource name, so the create rules have no `resourceNames`. Create the serving certificate Secret empty in advance, as the example does; the leader then only updates it. Without it, the leader creates the Secret, which the `create` rule for the registration Secret allows.
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -174,6 +214,10 @@ rules:
     resources: ["secrets"]
     resourceNames: ["cluster-credential-provider-fake"]
     verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["credential-provider-fake-serving-cert"]
+    verbs: ["get", "list", "watch", "update"]
   - apiGroups: ["apps"]
     resources: ["deployments"]
     resourceNames: ["fake-provider"]
@@ -221,9 +265,19 @@ subjects:
   - kind: ServiceAccount
     name: fake-provider
     namespace: vela-system
+---
+# Given in advance, empty: the leader fills it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: credential-provider-fake-serving-cert
+  namespace: vela-system
+type: Opaque
 ```
 
-The SDK never lists, watches, patches or deletes anything.
+The SDK lists and watches only the serving certificate Secret, with a `metadata.name` field selector, which is what lets `resourceNames` cover `list` and `watch`. It never patches or deletes anything.
+
+Front the pods with a Service named `credential-provider-<name>` on port 8443. With the default advertise address, cluster-gateway dials that Service.
 
 ## Running the conformance suite
 

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -30,8 +31,10 @@ var certPollInterval = servingcert.DefaultPollInterval
 
 const shutdownTimeout = 5 * time.Second
 
-// Run serves p until ctx ends. Only the leader of the provider's Lease serves: it writes the
-// registration Secret, then reports SERVING once the provider's health check passes.
+// Run serves p until ctx ends. Every pod serves calls. The leader of the provider's Lease also
+// keeps the serving certificate Secret (unless the certificate comes from files) and writes the
+// registration Secret. A pod reports SERVING while its gRPC server accepts calls, its serving
+// certificate is loaded and the provider's last health check passed.
 // It returns nil when ctx ends.
 func Run(ctx context.Context, p Provider, o Options) error {
 	o.setDefaults()
@@ -65,15 +68,8 @@ func Run(ctx context.Context, p Provider, o Options) error {
 		Logger:        o.Logger,
 	})
 	hs := health.NewServer()
-	setServing := func(serving bool) {
-		st := healthpb.HealthCheckResponse_NOT_SERVING
-		if serving {
-			st = healthpb.HealthCheckResponse_SERVING
-		}
-		hs.SetServingStatus("", st)
-		hs.SetServingStatus(v1alpha1.CredentialProvider_ServiceDesc.ServiceName, st)
-	}
-	setServing(false)
+	st := &servingState{health: hs, certs: certs, logger: o.Logger}
+	st.update(func() {})
 
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
 		GetCertificate: certs.GetCertificate,
@@ -98,30 +94,32 @@ func Run(ctx context.Context, p Provider, o Options) error {
 	if _, ok := p.(Describer); ok {
 		capabilities = append(capabilities, "describe")
 	}
-	// register writes the registration Secret, retrying every RetryPeriod until it succeeds or ctx ends.
-	register := func(ctx context.Context) bool {
+	// register writes the registration Secret, retrying every RetryPeriod until it succeeds or ctx
+	// ends. It writes nothing while no CA is loaded: the first certificate is still on its way.
+	register := func(ctx context.Context) {
 		for {
+			ca := certs.CAPEM()
+			if len(ca) == 0 {
+				return
+			}
 			err := registration.Write(ctx, o.KubeClient, registration.Registration{
 				ProviderName:     o.Name,
 				Namespace:        o.Namespace,
 				Endpoint:         o.AdvertiseAddress,
-				CAPEM:            certs.CAPEM(),
+				CAPEM:            ca,
 				ProtocolVersions: []string{ProtocolVersion},
 				Capabilities:     capabilities,
 				SchemaJSON:       schemaJSON,
 				Extra:            o.ExtraRegistrationData,
 				DeploymentName:   o.DeploymentName,
 			})
-			if err == nil {
-				return true
-			}
-			if ctx.Err() != nil {
-				return false
+			if err == nil || ctx.Err() != nil {
+				return
 			}
 			o.Logger.Error("could not write the registration Secret, retrying", "error", err)
 			select {
 			case <-ctx.Done():
-				return false
+				return
 			case <-o.Clock.After(o.RetryPeriod):
 			}
 		}
@@ -129,16 +127,27 @@ func Run(ctx context.Context, p Provider, o Options) error {
 	caChanged := make(chan struct{}, 1)
 
 	g, gctx := errgroup.WithContext(ctx)
-	g.Go(func() error { return serve(server, lis) })
+	g.Go(func() error { return serve(server, &watchedListener{Listener: lis, state: st}) })
 	g.Go(func() error { return serve(healthServer, healthLis) })
 	g.Go(func() error {
 		return certs.Run(gctx, func() {
+			st.update(func() {})
 			select {
 			case caChanged <- struct{}{}:
 			default:
 			}
 		})
 	})
+	g.Go(func() error {
+		runHealthChecks(gctx, p, o, st)
+		return nil
+	})
+	if o.CertFile == "" {
+		g.Go(func() error {
+			servingcert.Bootstrap(gctx, o.manageConfig())
+			return nil
+		})
+	}
 	g.Go(func() error {
 		return leader.Run(gctx, leader.Config{
 			Client:        o.KubeClient,
@@ -149,117 +158,149 @@ func Run(ctx context.Context, p Provider, o Options) error {
 			RenewDeadline: o.RenewDeadline,
 			RetryPeriod:   o.RetryPeriod,
 			OnStarted: func(lctx context.Context) {
-				// The term ends when lctx does: stop serving at once, even while a Check runs.
-				// ended, under mu, keeps a late Check result from turning this term back on.
-				var (
-					mu    sync.Mutex
-					ended bool
-				)
-				endTerm := func() {
-					mu.Lock()
-					defer mu.Unlock()
-					if ended {
-						return
-					}
-					ended = true
-					setServing(false)
-					svc.setLeading(false)
+				// The leader keeps the certificate Secret and the registration. Neither changes
+				// what this pod serves: every pod serves, leader or not.
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				if o.CertFile == "" {
+					wg.Go(func() {
+						_ = servingcert.Manage(lctx, o.manageConfig())
+					})
 				}
-				defer context.AfterFunc(lctx, endTerm)()
-				// AfterFunc does not wait for endTerm; end the term here too before returning.
-				defer endTerm()
-				// update runs f unless the term has ended.
-				update := func(f func()) {
-					mu.Lock()
-					defer mu.Unlock()
-					if !ended {
-						f()
-					}
-				}
-				// check runs Check for at most HealthCheckInterval and never past the end of the term;
-				// ok is false once the term ended. A late result is dropped with its channel.
-				check := func() (passed, ok bool) {
-					hc, isChecker := p.(HealthChecker)
-					if !isChecker {
-						return true, true
-					}
-					cctx, cancel := context.WithTimeout(lctx, o.HealthCheckInterval)
-					defer cancel()
-					result := make(chan error, 1)
-					go func() {
-						// A panicking Check counts as a failed check instead of crashing the process.
-						// The panic value is not logged: it may hold a credential.
-						defer func() {
-							if r := recover(); r != nil {
-								result <- errors.New("provider health check panicked")
-							}
-						}()
-						result <- hc.Check(cctx)
-					}()
-					select {
-					case err := <-result:
-						if err != nil {
-							o.Logger.Warn("provider health check failed", "error", err)
-						}
-						return err == nil, true
-					case <-cctx.Done():
-						if lctx.Err() != nil {
-							return false, false
-						}
-						o.Logger.Warn("health check timed out", "timeout", o.HealthCheckInterval)
-						return false, true
-					}
-				}
-
-				if !register(lctx) {
-					return
-				}
-				passed, ok := check()
-				if !ok {
-					return
-				}
-				update(func() {
-					svc.setLeading(true)
-					setServing(passed)
-				})
-				t := o.Clock.NewTicker(o.HealthCheckInterval)
-				defer t.Stop()
+				register(lctx)
 				for {
 					select {
 					case <-lctx.Done():
 						return
 					case <-caChanged:
 						register(lctx)
-					case <-t.C():
-						passed, ok := check()
-						if !ok {
-							return
-						}
-						update(func() { setServing(passed) })
 					}
 				}
-			},
-			OnStopped: func() {
-				setServing(false)
-				svc.setLeading(false)
 			},
 		})
 	})
 	g.Go(func() error {
 		<-gctx.Done()
-		hs.Shutdown() // NOT_SERVING for every service; later updates are ignored
+		st.shutdown() // NOT_SERVING for every service; later updates are ignored
+		if ctx.Err() != nil {
+			// A normal stop: keep serving while the endpoints drop this pod, so calls that
+			// still arrive through the Service are answered, then send GOAWAY to every client.
+			time.Sleep(o.ShutdownDelay)
+		}
 		stopGracefully(server, healthServer)
 		return nil
 	})
 	return g.Wait()
 }
 
+// servingState is the health status: SERVING while the gRPC server accepts calls, the serving
+// certificate is loaded and the last health check passed.
+type servingState struct {
+	health *health.Server
+	certs  servingcert.Source
+	logger *slog.Logger
+
+	mu        sync.Mutex
+	listening bool
+	checked   bool
+	serving   bool
+	reported  bool
+}
+
+func (s *servingState) update(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f()
+	serving := s.listening && s.checked && s.certs.Ready()
+	if s.reported && serving == s.serving {
+		return
+	}
+	s.reported, s.serving = true, serving
+	st := healthpb.HealthCheckResponse_NOT_SERVING
+	if serving {
+		st = healthpb.HealthCheckResponse_SERVING
+	}
+	s.health.SetServingStatus("", st)
+	s.health.SetServingStatus(v1alpha1.CredentialProvider_ServiceDesc.ServiceName, st)
+	s.logger.Info("serving status changed", "serving", serving, "listening", s.listening, "health_check_passed", s.checked, "certificate_loaded", s.certs.Ready())
+}
+
+// shutdown reports NOT_SERVING for good.
+func (s *servingState) shutdown() { s.health.Shutdown() }
+
+// watchedListener marks the state listening at the first Accept, and not listening at Close.
+type watchedListener struct {
+	net.Listener
+	state *servingState
+	once  sync.Once
+}
+
+func (l *watchedListener) Accept() (net.Conn, error) {
+	l.once.Do(func() { l.state.update(func() { l.state.listening = true }) })
+	return l.Listener.Accept()
+}
+
+func (l *watchedListener) Close() error {
+	l.state.update(func() { l.state.listening = false })
+	return l.Listener.Close()
+}
+
+// runHealthChecks runs the provider's health check at once and then every HealthCheckInterval,
+// on every pod, until ctx ends. A check gets at most one interval; one that takes longer counts
+// as failed, and its late result is dropped.
+func runHealthChecks(ctx context.Context, p Provider, o Options, st *servingState) {
+	hc, isChecker := p.(HealthChecker)
+	check := func() bool {
+		if !isChecker {
+			return true
+		}
+		cctx, cancel := context.WithTimeout(ctx, o.HealthCheckInterval)
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			// A panicking Check counts as a failed check instead of crashing the process.
+			// The panic value is not logged: it may hold a credential.
+			defer func() {
+				if r := recover(); r != nil {
+					result <- errors.New("provider health check panicked")
+				}
+			}()
+			result <- hc.Check(cctx)
+		}()
+		select {
+		case err := <-result:
+			if err != nil {
+				o.Logger.Warn("provider health check failed", "error", err)
+			}
+			return err == nil
+		case <-cctx.Done():
+			if ctx.Err() == nil {
+				o.Logger.Warn("health check timed out", "timeout", o.HealthCheckInterval)
+			}
+			return false
+		}
+	}
+	t := o.Clock.NewTicker(o.HealthCheckInterval)
+	defer t.Stop()
+	for {
+		passed := check()
+		if ctx.Err() != nil {
+			return
+		}
+		st.update(func() { st.checked = passed })
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C():
+		}
+	}
+}
+
 func certSource(o Options) (servingcert.Source, error) {
 	if o.CertFile != "" {
 		return servingcert.NewFromFiles(o.CertFile, o.KeyFile, o.CAFile, certPollInterval, o.Logger)
 	}
-	host, _, _ := net.SplitHostPort(o.AdvertiseAddress) // checked by validate
-	return servingcert.NewSelfSigned([]string{host})
+	return servingcert.NewFromSecret(o.KubeClient, o.Namespace, o.CertSecretName, o.Logger), nil
 }
 
 func listen(l net.Listener, addr string) (net.Listener, error) {
