@@ -32,7 +32,25 @@ var _ = Describe("clients", func() {
 		Expect(cc.GetState()).To(Equal(connectivity.Shutdown))
 	})
 
-	It("keeps a connection that is not Ready, which redials under backoff by itself", func() {
+	It("keeps the connection when a newer registration is malformed", func() {
+		ca, _ := newServingPair()
+		c := newClients(time.Now)
+		cc, e := c.get("fake", &registration{endpoint: "127.0.0.1:1001", ca: ca, seq: 1, secretName: "r"})
+		Expect(e).To(BeNil())
+		DeferCleanup(cc.Close)
+
+		_, e = c.get("fake", &registration{endpoint: "no-port", ca: ca, seq: 2, secretName: "r"})
+		Expect(e).NotTo(BeNil())
+		Expect(e.Reason).To(Equal(ReasonProviderNotRegistered))
+		_, e = c.get("fake", &registration{endpoint: "127.0.0.1:1002", ca: []byte("not a PEM"), seq: 3, secretName: "r"})
+		Expect(e).NotTo(BeNil())
+
+		Expect(cc.GetState()).NotTo(Equal(connectivity.Shutdown))
+	})
+
+	// gRPC redials a connection that is not Ready under backoff by itself; this spec checks only that
+	// reset leaves such a connection in place instead of closing it.
+	It("keeps a connection that is not Ready", func() {
 		ca, _ := newServingPair()
 		c := newClients(time.Now)
 		reg := &registration{endpoint: "127.0.0.1:1001", ca: ca, seq: 1}

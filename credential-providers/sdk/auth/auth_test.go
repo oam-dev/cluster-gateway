@@ -86,18 +86,21 @@ var _ = Describe("Authenticator", func() {
 		Expect(sent[0].Spec.Token).To(Equal(token))
 	})
 
-	DescribeTable("rejects a bad review as Unauthenticated",
-		func(mutate func(*authnv1.TokenReviewStatus)) {
+	DescribeTable("rejects a bad review as Unauthenticated, naming the cause",
+		func(mutate func(*authnv1.TokenReviewStatus), cause string) {
 			mutate(&reply)
-			expectCode(authn.Authenticate(ctxWithMD("Bearer "+token)), codes.Unauthenticated)
+			err := authn.Authenticate(ctxWithMD("Bearer " + token))
+			expectCode(err, codes.Unauthenticated)
+			Expect(status.Convert(err).Message()).To(ContainSubstring(cause))
 		},
-		Entry("not authenticated", func(s *authnv1.TokenReviewStatus) { s.Authenticated = false }),
-		Entry("different username", func(s *authnv1.TokenReviewStatus) { s.User.Username = "system:serviceaccount:default:other" }),
-		Entry("audience missing", func(s *authnv1.TokenReviewStatus) { s.Audiences = []string{"other"} }),
+		Entry("not authenticated", func(s *authnv1.TokenReviewStatus) { s.Authenticated = false }, "not authenticated"),
+		Entry("different username", func(s *authnv1.TokenReviewStatus) { s.User.Username = "system:serviceaccount:default:other" },
+			`"system:serviceaccount:default:other"`),
+		Entry("audience missing", func(s *authnv1.TokenReviewStatus) { s.Audiences = []string{"other"} }, `["other"]`),
 		Entry("status error message carrying the token", func(s *authnv1.TokenReviewStatus) {
 			s.Authenticated = false
 			s.Error = "invalid token " + token
-		}),
+		}, "not authenticated"),
 	)
 
 	DescribeTable("rejects bad metadata as Unauthenticated without a TokenReview",

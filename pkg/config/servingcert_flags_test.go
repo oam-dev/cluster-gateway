@@ -46,6 +46,28 @@ var _ = Describe("Serving certificate flags", func() {
 		Entry(nil, "--cluster-gateway-tls-resync-period", "5m"),
 	)
 
+	It("name the first dependent flag in a fixed order when several are set", func() {
+		Expect(parse(
+			"--cluster-gateway-tls-resync-period=5m",
+			"--cluster-gateway-cert-dir=/var/run/serving-cert",
+			"--cluster-gateway-service=vela-system/gateway-service",
+		)).To(Succeed())
+
+		for range 20 {
+			Expect(ValidateServingCert()).To(MatchError(HavePrefix("--cluster-gateway-service ")))
+		}
+	})
+
+	DescribeTable("refuse an empty --cluster-gateway-apiservice with --cluster-gateway-tls-secret",
+		func(value string) {
+			Expect(parse("--cluster-gateway-tls-secret=vela-system/cluster-gateway-tls", "--cluster-gateway-apiservice="+value)).To(Succeed())
+
+			Expect(ValidateServingCert()).To(MatchError(ContainSubstring("--cluster-gateway-apiservice")))
+		},
+		Entry("empty", ""),
+		Entry("blank", "  "),
+	)
+
 	It("accept every dependent flag together with --cluster-gateway-tls-secret", func() {
 		Expect(parse(
 			"--cluster-gateway-tls-secret=vela-system/cluster-gateway-tls",

@@ -410,6 +410,17 @@ var _ = Describe("Run", func() {
 		})
 	})
 
+	It("counts a panicking Check as failed instead of crashing", func() {
+		var logs syncBuffer
+		o := runOptions(client, "a")
+		o.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+		in := startRun(&runProvider{check: func(context.Context) error { panic("boom") }}, o)
+
+		Eventually(logs.String).Should(ContainSubstring("provider health check panicked"))
+		Expect(logs.String()).NotTo(ContainSubstring("boom"))
+		Expect(healthOf(dial(in.healthLis, insecure.NewCredentials()))()).To(HaveEach(notServing))
+	})
+
 	It("serves, registers and answers once leading", func() {
 		in := startRun(&runProvider{}, runOptions(client, "a"))
 		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))

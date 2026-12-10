@@ -331,8 +331,12 @@ func StartBackgroundReconciler(ctx context.Context, c client.Client, secretNames
 			if err == nil && certDir != "" && res != nil {
 				certFile := filepath.Join(certDir, CertKey)
 				keyFile := filepath.Join(certDir, KeyKey)
-				_, _ = WriteFileIfChanged(certFile, res.Cert)
-				_, _ = WriteFileIfChanged(keyFile, res.Key)
+				if _, err := WriteFileIfChanged(certFile, res.Cert); err != nil {
+					klog.ErrorS(err, "Failed to write cert file", "path", certFile)
+				}
+				if _, err := WriteFileIfChanged(keyFile, res.Key); err != nil {
+					klog.ErrorS(err, "Failed to write key file", "path", keyFile)
+				}
 			}
 			return len(apiService.Spec.CABundle) > 0 && !apiService.Spec.InsecureSkipTLSVerify, nil
 		})

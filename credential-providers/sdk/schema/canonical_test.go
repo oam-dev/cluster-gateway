@@ -34,5 +34,14 @@ var _ = Describe("Canonicalize", func() {
 		Entry("garbage", `not json`),
 		Entry("empty", ``),
 		Entry("trailing data", `{"a":1} {"b":2}`),
+		Entry("duplicate key", `{"roleArn":"a","roleArn":"b"}`),
+		Entry("duplicate key in a nested object", `{"a":{"b":1,"b":2}}`),
+		Entry("duplicate key in an object inside an array", `{"a":[{"b":1},{"c":1,"c":2}]}`),
 	)
+
+	It("accepts the same key in different objects", func() {
+		out, err := Canonicalize([]byte(`{"a":{"x":1},"b":{"x":2},"c":[{"x":3},{"x":4}]}`))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(out)).To(Equal(`{"a":{"x":1},"b":{"x":2},"c":[{"x":3},{"x":4}]}`))
+	})
 })

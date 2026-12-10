@@ -30,10 +30,19 @@ var _ = Describe("commonLabels", func() {
 		Expect(service.Spec.Selector).To(Equal(map[string]string{"app": "gateway"}))
 	})
 
+	It("keeps app: gateway on the Deployment and its pods when commonLabels sets app", func() {
+		objs := render(namespace, "commonLabels:\n  app: other\n  team: platform\n")
+		deployment := one[appsv1.Deployment](objs, "Deployment", "gateway-deployment")
+		Expect(deployment.Labels).To(Equal(map[string]string{"app": "gateway", "team": "platform"}))
+		Expect(deployment.Spec.Template.Labels).To(Equal(map[string]string{"app": "gateway", "team": "platform"}))
+		Expect(deployment.Spec.Selector.MatchLabels).To(Equal(map[string]string{"app": "gateway"}))
+	})
+
 	It("changes nothing when unset or empty", func() {
 		Expect(render(namespace, "commonLabels: {}\n")).To(Equal(render(namespace, "")))
 		for _, obj := range render(namespace, "") {
 			Expect(obj.GetLabels()).NotTo(HaveKey("team"))
+			Expect(obj.GetLabels()).NotTo(HaveKey("env"))
 		}
 	})
 })

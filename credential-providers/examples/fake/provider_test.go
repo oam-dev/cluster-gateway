@@ -53,6 +53,13 @@ var _ = Describe("fake provider", func() {
 		Expect(cred.Expiration).To(Equal(clk.Now().Add(time.Minute)))
 	})
 
+	It("uses 14 minutes for a Provider built without TokenLife", func() {
+		lit := &fake.Provider{Cloud: cloud}
+		cred, err := lit.GetCredential(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cred.Expiration).To(Equal(clk.Now().Add(14 * time.Minute)))
+	})
+
 	It("is refused after Refuse until Reset", func() {
 		cloud.Refuse()
 		_, err := p.GetCredential(ctx, req)

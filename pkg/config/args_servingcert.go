@@ -58,14 +58,18 @@ func ParseNamespacedName(val, defaultNamespace string) (string, string, error) {
 // ValidateServingCert validates serving cert flags if enabled.
 func ValidateServingCert() error {
 	if len(ClusterGatewayTLSSecret) == 0 {
-		for flag, set := range map[string]bool{
-			"--cluster-gateway-service":           len(ClusterGatewayService) > 0,
-			"--cluster-gateway-apiservice":        ClusterGatewayAPIService != defaultClusterGatewayAPIService,
-			"--cluster-gateway-cert-dir":          len(ClusterGatewayCertDir) > 0,
-			"--cluster-gateway-tls-resync-period": ClusterGatewayTLSResyncPeriod != defaultClusterGatewayTLSResyncPeriod,
+		// A slice, not a map, so the first flag set is the one reported.
+		for _, f := range []struct {
+			flag string
+			set  bool
+		}{
+			{"--cluster-gateway-service", len(ClusterGatewayService) > 0},
+			{"--cluster-gateway-apiservice", ClusterGatewayAPIService != defaultClusterGatewayAPIService},
+			{"--cluster-gateway-cert-dir", len(ClusterGatewayCertDir) > 0},
+			{"--cluster-gateway-tls-resync-period", ClusterGatewayTLSResyncPeriod != defaultClusterGatewayTLSResyncPeriod},
 		} {
-			if set {
-				return fmt.Errorf("%s can only be set when --cluster-gateway-tls-secret is configured", flag)
+			if f.set {
+				return fmt.Errorf("%s can only be set when --cluster-gateway-tls-secret is configured", f.flag)
 			}
 		}
 		return nil
@@ -73,6 +77,9 @@ func ValidateServingCert() error {
 
 	if _, _, err := ParseNamespacedName(ClusterGatewayTLSSecret, SecretNamespace); err != nil {
 		return fmt.Errorf("invalid --cluster-gateway-tls-secret: %w", err)
+	}
+	if strings.TrimSpace(ClusterGatewayAPIService) == "" {
+		return fmt.Errorf("--cluster-gateway-apiservice must not be empty")
 	}
 	if len(ClusterGatewayService) > 0 {
 		if _, _, err := ParseNamespacedName(ClusterGatewayService, SecretNamespace); err != nil {

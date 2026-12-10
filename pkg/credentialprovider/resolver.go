@@ -284,7 +284,7 @@ func (r *Resolver) credential(ctx context.Context, reg *registration, req Reques
 }
 
 // refreshAt is when the credential is refreshed: at the token refresh interval in effect or at 80% of its life,
-// whichever is sooner, and not sooner than minRefresh after its fetch.
+// whichever is sooner, and not sooner than minRefresh after its fetch unless the credential expires first.
 func (r *Resolver) refreshAt(e entry, req Request, s settings) time.Time {
 	refresh := e.life * 8 / 10
 	if s.refresh > refresh {
@@ -292,7 +292,7 @@ func (r *Resolver) refreshAt(e entry, req Request, s settings) time.Time {
 	} else if s.refresh > 0 {
 		refresh = s.refresh
 	}
-	return e.fetchedAt.Add(max(refresh, minRefresh))
+	return e.fetchedAt.Add(min(max(refresh, minRefresh), e.life))
 }
 
 func serveStale(e entry, now time.Time) (Access, *Error) {

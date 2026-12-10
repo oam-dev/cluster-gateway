@@ -31,6 +31,8 @@ type Credentials[V any] struct {
 	group   singleflight.Group
 	mu      sync.Mutex
 	entries map[Key]credential[V]
+	// gen counts Drop and Clear calls; a mint that started before one of them does not store.
+	gen uint64
 }
 
 func NewCredentials[V any](clk clock.Clock, c Classifier) *Credentials[V] {
@@ -62,6 +64,7 @@ func (c *Credentials[V]) Get(ctx context.Context, key Key,
 		if e, ok := c.lookup(key); ok && c.fresh(e) {
 			return minted[V]{v: e.v, fromCache: true}, nil
 		}
+		gen := c.generation()
 		mintedAt := c.clk.Now()
 		v, expiry, err := mint(mctx)
 		if err != nil {
@@ -69,6 +72,10 @@ func (c *Credentials[V]) Get(ctx context.Context, key Key,
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if c.gen != gen {
+			return minted[V]{v: v}, nil
+		}
+		c.evictExpired()
 		if expiry.IsZero() {
 			delete(c.entries, key)
 		} else {
@@ -95,14 +102,33 @@ func (c *Credentials[V]) failed(key Key, err error) (minted[V], error) {
 	return minted[V]{}, err
 }
 
+// evictExpired forgets entries whose credential has expired, so a cluster or config that is no
+// longer requested does not keep its token or key in memory. The caller holds mu.
+func (c *Credentials[V]) evictExpired() {
+	now := c.clk.Now()
+	for k, e := range c.entries {
+		if !now.Before(e.expiry) {
+			delete(c.entries, k)
+		}
+	}
+}
+
+func (c *Credentials[V]) generation() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen
+}
+
 func (c *Credentials[V]) Drop(key Key) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	delete(c.entries, key)
 }
 
 func (c *Credentials[V]) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	clear(c.entries)
 }

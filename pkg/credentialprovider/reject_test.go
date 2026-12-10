@@ -103,17 +103,22 @@ var _ = Describe("Resolver.CertificateRejected", func() {
 		}()
 		Eventually(entered).Should(Receive())
 		var wg sync.WaitGroup
+		reasons := make(chan Reason, 9)
 		for range 9 {
 			wg.Go(func() {
 				defer GinkgoRecover()
-				rejected(used)
+				reasons <- rejected(used).Reason
 			})
 		}
 
 		close(hold)
 		wg.Wait()
+		close(reasons)
 
 		Eventually(first).Should(Receive(Equal(ReasonProviderUnavailable)))
+		for r := range reasons {
+			Expect(r).To(Equal(ReasonProviderUnavailable))
+		}
 		Expect(f.describeCalls()).To(Equal(2))
 	})
 

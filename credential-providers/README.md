@@ -47,7 +47,7 @@ type HealthChecker interface {
 }
 ```
 
-A `Credential` holds either `Token`, or `ClientCertPEM` and `ClientKeyPEM`, never both. Set `Expiration`. A credential without one is not cached. A malformed credential (neither a token nor a certificate, both, a certificate without its key, or one that has already expired) is not returned: the caller gets `Unavailable`.
+A `Credential` holds either `Token`, or `ClientCertPEM` and `ClientKeyPEM`, never both. Set `Expiration`. A credential without one is not cached. A malformed credential (neither a token nor a certificate, both, a certificate without its key, or one that has already expired) is not returned: the caller gets `Unavailable`, so cluster-gateway reports it as the retryable `ProviderUnavailable`. That is deliberate: a cached credential can still be served while the provider is fixed. A provider that does not use the SDK and sends a malformed credential gets `ProviderIncompatible` from the gateway instead.
 
 Mark errors so the SDK returns the right gRPC code:
 
@@ -231,9 +231,9 @@ The suite runs your provider with `sdk.Run` against a fake Kubernetes client and
 
 ```go
 type FakeCloud interface {
-	Refuse()          // the next cloud calls are refused
-	MakeUnavailable() // the next cloud calls fail as unavailable
-	Reset()           // back to normal
+	Refuse()          // cloud calls are refused until Reset
+	MakeUnavailable() // cloud calls fail as unavailable until Reset
+	Reset()           // ends Refuse and MakeUnavailable
 	Calls() int       // credential mints asked for so far, failed ones included
 }
 ```

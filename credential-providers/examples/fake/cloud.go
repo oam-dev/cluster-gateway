@@ -35,10 +35,10 @@ func NewCloud(clk clock.Clock) *Cloud {
 	return &Cloud{clk: clk, denied: map[string]bool{}}
 }
 
-// Refuse makes the next cloud calls fail as refused.
+// Refuse makes cloud calls fail as refused until Reset.
 func (c *Cloud) Refuse() { c.set(func() { c.refused = true }) }
 
-// MakeUnavailable makes the next cloud calls fail as unavailable.
+// MakeUnavailable makes cloud calls fail as unavailable until Reset.
 func (c *Cloud) MakeUnavailable() { c.set(func() { c.unavailable = true }) }
 
 // Reset ends Refuse and MakeUnavailable.

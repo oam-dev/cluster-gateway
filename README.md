@@ -135,17 +135,18 @@ the installation guide [here](https://open-cluster-management.io/scenarios/pushi
 
 | Value | Default | Meaning |
 |---|---|---|
-| `secretNamespace` | `vela-system` | the namespace the gateway reads cluster Secrets from |
-| `createSecretNamespace` | `false` | create `secretNamespace`; leave it false when the namespace already exists, as `vela-system` does |
-| `commonLabels` | `{}` | labels added to every object the chart renders and to the Deployment's pod template; they are not added to any selector |
+| `secretNamespace` | `open-cluster-management-credentials` | the namespace the gateway reads cluster Secrets from |
+| `createSecretNamespace` | `true` | create `secretNamespace`; set it to false when something else manages the namespace, as KubeVela does for `vela-system` |
+| `commonLabels` | `{}` | labels added to every object the chart renders and to the Deployment's pod template; they are not added to any selector, and an `app` key is ignored on the Deployment and its pods, which keep `app: gateway` |
 
-**Upgrading a release whose chart created the namespace.** Earlier versions of
-this chart always created `secretNamespace`. If you upgrade such a release and
-leave `createSecretNamespace` at `false`, Helm sees that the Namespace is no
-longer part of the release and deletes it, together with every cluster Secret
-in it. Before the upgrade, either set `createSecretNamespace: true` and keep
-your `secretNamespace`, or add the annotation `helm.sh/resource-policy: keep`
-to the Namespace so that Helm leaves it in place.
+**Turning off `createSecretNamespace` on an existing release.** The defaults
+match earlier versions of this chart, so an upgrade with the defaults, or with
+`--reuse-values`, keeps the Namespace and its cluster Secrets. If you set
+`createSecretNamespace: false` on a release that created the Namespace, Helm
+sees that the Namespace is no longer part of the release and deletes it,
+together with every cluster Secret in it. Before such an upgrade, add the
+annotation `helm.sh/resource-policy: keep` to the Namespace so that Helm leaves
+it in place.
 
 ### Serving certificate
 
@@ -240,7 +241,8 @@ the gateway would replace its content with a new CA, which cert-manager would
 then overwrite.
 
 The chart renders the APIService with `insecureSkipTLSVerify: false` and never
-renders its `caBundle`: the gateway sets it before it serves. Because the field
+renders its `caBundle`: the gateway sets it at startup, and its background loop
+retries if that fails. Because the field
 is in no manifest, neither `helm upgrade` nor a GitOps sync changes it, and no
 `ignoreDifferences` is needed for the APIService. On a fresh install the
 APIService is unavailable for the few seconds before the gateway sets it.
@@ -257,7 +259,7 @@ alone; to keep the diff quiet, ignore it:
 ignoreDifferences:
   - kind: Secret
     name: cluster-gateway-tls
-    namespace: vela-system
+    namespace: open-cluster-management-credentials
     jsonPointers: [/data]
 ```
 
@@ -315,7 +317,7 @@ already reads Secrets there. The provider name must be a DNS-1123 label (lower
 case letters, digits and `-`, at most 63 characters); any other name fails with
 `ConfigInvalid`.
 
-Reads of a `ClusterGateway` (get, list, watch) show the credential type and,
+Reads of a `ClusterGateway` (get and list; watch is not supported) show the credential type and,
 when the gateway holds a description of the cluster, its endpoint, its CA bundle
 (`spec.access.endpoint.const.caBundle`) and its cloud status (`status.cloud`).
 Reads use what is in memory. They never call the provider and never return a
@@ -357,7 +359,7 @@ authenticate to the provider.
 | No shared protocol version, the provider does not implement the call, or the credential is neither a token nor a complete certificate and key | 503 | `ProviderIncompatible` |
 | Provider unreachable, timed out, rejected the gateway's token, the token request failed, the credential is already expired, the registrations cannot be listed, or the credential resolver is not initialized yet | 503, `Retry-After: 5` | `ProviderUnavailable` |
 | The spoke's certificate failed verification and the CA bundle has changed since the request used it | 503, `Retry-After: 1` | `ProviderUnavailable` |
-| The spoke's certificate failed verification and a fresh describe returned the same CA and endpoint | 503 | `CAMismatch` |
+| The spoke's certificate failed verification and a fresh describe returned the same CA and endpoint, or a describe in the last minute succeeded | 503 | `CAMismatch` |
 | Provider denied access | 403 | `AccessDenied` |
 | Config fails the schema, provider rejected it, endpoint refused, no endpoint or CA, more than 16 CAs, the `provider` key is missing or not a DNS-1123 label, or the endpoint type is `ClusterProxy` | 503 | `ConfigInvalid` |
 

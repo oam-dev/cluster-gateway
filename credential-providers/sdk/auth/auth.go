@@ -57,9 +57,16 @@ func (a *Authenticator) Authenticate(ctx context.Context) error {
 		}
 		return status.Error(codes.Unavailable, "token review failed: "+reason)
 	}
+	// The denial names the reviewed username and audiences so a wrong --allowed-caller or audience
+	// shows in the call log. status.Error is left out: it can repeat the token.
 	s := review.Status
-	if !s.Authenticated || s.User.Username != a.allowedCaller || !slices.Contains(s.Audiences, a.audience) {
-		return status.Error(codes.Unauthenticated, "caller not allowed")
+	switch {
+	case !s.Authenticated:
+		return status.Error(codes.Unauthenticated, "caller not allowed: token not authenticated")
+	case s.User.Username != a.allowedCaller:
+		return status.Errorf(codes.Unauthenticated, "caller not allowed: username %q is not the allowed caller %q", s.User.Username, a.allowedCaller)
+	case !slices.Contains(s.Audiences, a.audience):
+		return status.Errorf(codes.Unauthenticated, "caller not allowed: token audiences %q do not include %q", s.Audiences, a.audience)
 	}
 	return nil
 }

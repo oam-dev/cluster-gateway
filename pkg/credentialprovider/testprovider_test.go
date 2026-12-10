@@ -169,11 +169,22 @@ func (p *testProvider) DescribeCluster(ctx context.Context, r *v1alpha1.Describe
 	case desc != nil:
 		return desc, nil
 	}
+	if err := p.provider.Authorize(ctx, sdk.AuthorizeRequest{Method: sdk.MethodDescribeCluster, Cluster: r.GetCluster(), ConfigJSON: r.GetConfigJson()}); err != nil {
+		return nil, sdkStatus(err)
+	}
 	d, err := p.provider.DescribeCluster(ctx, sdk.DescribeRequest{Cluster: r.GetCluster(), ConfigJSON: r.GetConfigJson()})
 	if err != nil {
 		return nil, sdkStatus(err)
 	}
-	return &v1alpha1.ClusterDescription{Endpoint: d.Endpoint, CaPem: d.CAPEM}, nil
+	return &v1alpha1.ClusterDescription{Endpoint: d.Endpoint, CaPem: d.CAPEM, Phase: fakePhases[d.Phase], Version: d.Version}, nil
+}
+
+// fakePhases maps the fake provider's phase the way the SDK does.
+var fakePhases = map[sdk.Phase]v1alpha1.Phase{
+	sdk.PhaseReady:       v1alpha1.Phase_PHASE_READY,
+	sdk.PhaseUpdating:    v1alpha1.Phase_PHASE_UPDATING,
+	sdk.PhaseDegraded:    v1alpha1.Phase_PHASE_DEGRADED,
+	sdk.PhaseUnavailable: v1alpha1.Phase_PHASE_UNAVAILABLE,
 }
 
 func (p *testProvider) GetCredential(ctx context.Context, r *v1alpha1.CredentialRequest) (*v1alpha1.Credential, error) {
@@ -196,6 +207,9 @@ func (p *testProvider) GetCredential(ctx context.Context, r *v1alpha1.Credential
 		return nil, errOverride
 	case cred != nil:
 		return cred, nil
+	}
+	if err := p.provider.Authorize(ctx, sdk.AuthorizeRequest{Method: sdk.MethodGetCredential, Cluster: r.GetCluster(), ConfigJSON: r.GetConfigJson(), Endpoint: r.GetEndpoint()}); err != nil {
+		return nil, sdkStatus(err)
 	}
 	c, err := p.provider.GetCredential(ctx, sdk.CredentialRequest{Cluster: r.GetCluster(), ConfigJSON: r.GetConfigJson()})
 	if err != nil {

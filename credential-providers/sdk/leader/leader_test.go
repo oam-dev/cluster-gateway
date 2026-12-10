@@ -243,4 +243,13 @@ var _ = Describe("Run", func() {
 		Expect(r.list()).To(BeEmpty())
 		Expect(client.Actions()).To(BeEmpty())
 	})
+
+	It("rejects a lease that is not a whole number of seconds without touching the API", func() {
+		c := config(client, "a", r)
+		c.LeaseDuration = 1500 * time.Millisecond
+		done := make(chan error, 1)
+		go func() { done <- Run(context.Background(), c) }()
+		Eventually(done, time.Second).Should(Receive(MatchError(ContainSubstring("whole number of seconds"))))
+		Expect(client.Actions()).To(BeEmpty())
+	})
 })

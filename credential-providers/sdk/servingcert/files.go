@@ -16,6 +16,7 @@ import (
 type fromFiles struct {
 	certFile, keyFile, caFile string
 	interval                  time.Duration
+	logger                    *slog.Logger // nil: slog.Default() at the time of the warning
 
 	mu   sync.RWMutex
 	sums [3][sha256.Size]byte
@@ -25,11 +26,12 @@ type fromFiles struct {
 
 // NewFromFiles loads a PEM certificate, key and CA (for example from cert-manager)
 // and, while Run is active, reloads them every pollInterval when their content changes.
-func NewFromFiles(certFile, keyFile, caFile string, pollInterval time.Duration) (Source, error) {
+// Reload failures are logged to logger, or to slog.Default() when logger is nil.
+func NewFromFiles(certFile, keyFile, caFile string, pollInterval time.Duration, logger *slog.Logger) (Source, error) {
 	if pollInterval <= 0 {
 		pollInterval = DefaultPollInterval
 	}
-	s := &fromFiles{certFile: certFile, keyFile: keyFile, caFile: caFile, interval: pollInterval}
+	s := &fromFiles{certFile: certFile, keyFile: keyFile, caFile: caFile, interval: pollInterval, logger: logger}
 	if _, _, err := s.load(); err != nil {
 		return nil, err
 	}
@@ -58,8 +60,14 @@ func (s *fromFiles) load() ([3][sha256.Size]byte, bool, error) {
 	if err != nil {
 		return sums, false, fmt.Errorf("load serving certificate %s: %w", s.certFile, err)
 	}
-	if !x509.NewCertPool().AppendCertsFromPEM(data[2]) {
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(data[2]) {
 		return sums, false, errors.New("no CA certificate in " + s.caFile)
+	}
+	// Clients trust only this CA, so a set whose CA does not sign the certificate (a half-done
+	// rotation, or files from different generations) would break every dial: keep the previous set.
+	if err := verifyChain(cert, roots); err != nil {
+		return sums, false, fmt.Errorf("serving certificate %s is not signed by the CA in %s: %w", s.certFile, s.caFile, err)
 	}
 	s.mu.Lock()
 	s.sums, s.cert, s.ca = sums, &cert, data[2]
@@ -101,8 +109,37 @@ func (s *fromFiles) Run(ctx context.Context, onChange func()) error {
 			}
 			if failure := fmt.Sprintf("%x %s", sums, err); failure != lastWarned {
 				lastWarned = failure
-				slog.Warn("serving certificate reload failed", "error", err)
+				logger := s.logger
+				if logger == nil {
+					logger = slog.Default()
+				}
+				logger.Warn("serving certificate reload failed", "error", err)
 			}
 		}
 	}
+}
+
+// verifyChain checks that the leaf of cert chains to roots, using the rest of cert as
+// intermediates. Validity periods are checked at the leaf's NotBefore, so only the signatures
+// decide: expiry is cert-manager's concern, not a reason to refuse a reload.
+func verifyChain(cert tls.Certificate, roots *x509.CertPool) error {
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return err
+	}
+	intermediates := x509.NewCertPool()
+	for _, der := range cert.Certificate[1:] {
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			return err
+		}
+		intermediates.AddCert(c)
+	}
+	_, err = leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		CurrentTime:   leaf.NotBefore,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	})
+	return err
 }

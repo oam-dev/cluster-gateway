@@ -193,6 +193,27 @@ var _ = Describe("Resolver describe schedule", func() {
 			Expect(a.Token).To(Equal(moved.access.Token))
 		})
 
+		It("does not apply a slower describe that moves the cluster after another describe moved it", func() {
+			used := f.mustResolve(req).CA
+			hold, entered := make(chan struct{}), make(chan struct{}, 1)
+			f.prov.set(func() {
+				f.prov.describeHold, f.prov.describeEntered = hold, entered
+				f.prov.description = &v1alpha1.ClusterDescription{Endpoint: "https://slow.fake.invalid", CaPem: f.spokeCA}
+			})
+			f.clk.Step(interval)
+			f.mustResolve(req)
+			Eventually(entered).Should(Receive())
+
+			moveNow(used)
+			moved, _ := f.resolver.cache.peek(slot{testProviderName, "spoke"}, key())
+			close(hold)
+			settle()
+
+			a := f.mustResolve(req)
+			Expect(a.Endpoint).To(Equal("https://moved.fake.invalid"))
+			Expect(a.Token).To(Equal(moved.access.Token))
+		})
+
 		It("does not apply a credential refresh for the endpoint the cluster moved from", func() {
 			used := f.mustResolve(req).CA
 			hold, entered := make(chan struct{}), make(chan struct{}, 1)
@@ -227,7 +248,7 @@ var _ = Describe("Resolver describe schedule", func() {
 
 			Expect(f.describeCalls()).To(Equal(2))
 			Expect(f.credentialCalls()).To(Equal(1))
-			Expect(described()).To(Equal(Description{Endpoint: first.Endpoint, CA: first.CA, Cloud: &CloudStatus{Phase: "Unknown"}}))
+			Expect(described()).To(Equal(Description{Endpoint: first.Endpoint, CA: first.CA, Cloud: &CloudStatus{Phase: "Ready"}}))
 		},
 		Entry("a denied endpoint", func() *v1alpha1.ClusterDescription {
 			return &v1alpha1.ClusterDescription{Endpoint: "https://169.254.169.254", CaPem: f.spokeCA}

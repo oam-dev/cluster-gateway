@@ -121,7 +121,7 @@ var _ = Describe("NewFromFiles", func() {
 	It("serves the certificate from disk and returns the CA file bytes", func() {
 		set := newPEMSet()
 		publish(set)
-		src, err := NewFromFiles(certFile, keyFile, caFile, poll)
+		src, err := NewFromFiles(certFile, keyFile, caFile, poll, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(src.CAPEM()).To(Equal(set.ca))
 		leaf, err := handshake(src, src.CAPEM(), host)
@@ -145,7 +145,7 @@ var _ = Describe("NewFromFiles", func() {
 			first = newPEMSet()
 			publish(first)
 			var err error
-			src, err = NewFromFiles(certFile, keyFile, caFile, poll)
+			src, err = NewFromFiles(certFile, keyFile, caFile, poll, nil)
 			Expect(err).NotTo(HaveOccurred())
 			changes.Store(0)
 			var ctx context.Context
@@ -168,6 +168,16 @@ var _ = Describe("NewFromFiles", func() {
 			leaf, err := handshake(src, src.CAPEM(), host)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(leaf.Raw).To(Equal(leafDER(second)))
+		})
+
+		It("keeps the previous set when the new CA does not sign the new certificate", func() {
+			mixed := newPEMSet()
+			mixed.ca = first.ca
+			publish(mixed)
+			Consistently(changes.Load, 5*poll, poll).Should(BeEquivalentTo(0))
+			leaf, err := handshake(src, src.CAPEM(), host)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(leaf.Raw).To(Equal(leafDER(first)))
 		})
 
 		It("keeps the previous certificate when the replacement is bad", func() {
@@ -231,15 +241,39 @@ var _ = Describe("NewFromFiles", func() {
 
 	It("fails when a file is missing", func() {
 		publish(newPEMSet())
-		_, err := NewFromFiles(certFile, keyFile, filepath.Join(dir, "missing.crt"), poll)
+		_, err := NewFromFiles(certFile, keyFile, filepath.Join(dir, "missing.crt"), poll, nil)
 		Expect(err).To(HaveOccurred())
+	})
+
+	It("fails when the CA does not sign the certificate", func() {
+		set := newPEMSet()
+		set.ca = newPEMSet().ca
+		publish(set)
+		_, err := NewFromFiles(certFile, keyFile, caFile, poll, nil)
+		Expect(err).To(MatchError(ContainSubstring("not signed by the CA")))
+	})
+
+	It("logs reload failures to the logger it was given", func() {
+		publish(newPEMSet())
+		var buf syncBuffer
+		src, err := NewFromFiles(certFile, keyFile, caFile, poll, slog.New(slog.NewTextHandler(&buf, nil)))
+		Expect(err).NotTo(HaveOccurred())
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- src.Run(ctx, func() {}) }()
+		DeferCleanup(func() {
+			cancel()
+			Eventually(done).Should(Receive(BeNil()))
+		})
+		Expect(os.Remove(certFile)).To(Succeed())
+		Eventually(buf.String, 2*poll, poll/4).Should(ContainSubstring("serving certificate reload failed"))
 	})
 
 	It("fails when the key does not match the certificate", func() {
 		set := newPEMSet()
 		set.key = newPEMSet().key
 		publish(set)
-		_, err := NewFromFiles(certFile, keyFile, caFile, poll)
+		_, err := NewFromFiles(certFile, keyFile, caFile, poll, nil)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).NotTo(ContainSubstring("PRIVATE KEY"))
 	})

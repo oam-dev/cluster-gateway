@@ -1,7 +1,10 @@
 # Build the manager binary
 FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS builder
-ARG OS
-ARG ARCH
+# buildx sets TARGETOS/TARGETARCH per platform; OS/ARCH (from the Makefile) override them
+ARG TARGETOS
+ARG TARGETARCH
+ARG OS=${TARGETOS}
+ARG ARCH=${TARGETARCH}
 
 WORKDIR /workspace
 # Copy the Go Modules manifests

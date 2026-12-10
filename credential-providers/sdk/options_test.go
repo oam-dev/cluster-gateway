@@ -3,6 +3,7 @@ package sdk
 import (
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -93,6 +94,18 @@ var _ = Describe("Options", func() {
 		Entry("lease shorter than a second", func(o *Options) {
 			o.LeaseDuration, o.RenewDeadline, o.RetryPeriod = 500*time.Millisecond, 200*time.Millisecond, 50*time.Millisecond
 		}, "LeaseDuration"),
+		Entry("lease not a whole number of seconds", func(o *Options) {
+			o.LeaseDuration = 1500 * time.Millisecond
+			o.RenewDeadline, o.RetryPeriod = time.Second, 100*time.Millisecond
+		}, "LeaseDuration", "whole number of seconds"),
+		Entry("retry period too long for the renew deadline", func(o *Options) { o.RetryPeriod = 9 * time.Second }, "RetryPeriod"),
+		Entry("AdvertiseAddress port not a number", func(o *Options) { o.AdvertiseAddress = "provider.example:https" }, "AdvertiseAddress"),
+		Entry("AdvertiseAddress port zero", func(o *Options) { o.AdvertiseAddress = "provider.example:0" }, "AdvertiseAddress"),
+		Entry("default AdvertiseAddress host label too long", func(o *Options) {
+			o.Name = strings.Repeat("a", 44)
+			o.AdvertiseAddress = ""
+		}, "AdvertiseAddress", "shorten Name"),
+		Entry("AdvertiseAddress port out of range", func(o *Options) { o.AdvertiseAddress = "provider.example:65536" }, "AdvertiseAddress"),
 		Entry("negative HealthCheckInterval", func(o *Options) { o.HealthCheckInterval = -time.Second }, "HealthCheckInterval"),
 		Entry("negative LeaseDuration", func(o *Options) { o.LeaseDuration = -time.Second }, "LeaseDuration"),
 		Entry("negative RenewDeadline", func(o *Options) { o.RenewDeadline = -time.Second }, "RenewDeadline"),

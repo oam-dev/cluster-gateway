@@ -6,14 +6,17 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/pflag"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/utils/clock"
 
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/leader"
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
 )
 
@@ -128,8 +131,11 @@ func (o *Options) validate() error {
 			errs = append(errs, fmt.Errorf("%s is required", f[0]))
 		}
 	}
-	if host, _, err := net.SplitHostPort(o.AdvertiseAddress); err != nil || host == "" {
-		errs = append(errs, fmt.Errorf("AdvertiseAddress %q must be host:port", o.AdvertiseAddress))
+	if host, port, err := net.SplitHostPort(o.AdvertiseAddress); err != nil || host == "" || !validPort(port) {
+		errs = append(errs, fmt.Errorf("AdvertiseAddress %q must be host:port with a port from 1 to 65535", o.AdvertiseAddress))
+	} else if label := longLabel(host); label != "" {
+		// The default host is credential-provider-<Name>.<Namespace>.svc, so a long Name lands here.
+		errs = append(errs, fmt.Errorf("AdvertiseAddress host %q has a label longer than 63 characters (%q): shorten Name or set AdvertiseAddress", host, label))
 	}
 	anyTLS := o.CertFile != "" || o.KeyFile != "" || o.CAFile != ""
 	allTLS := o.CertFile != "" && o.KeyFile != "" && o.CAFile != ""
@@ -154,11 +160,35 @@ func (o *Options) validate() error {
 			errs = append(errs, fmt.Errorf("%s %s must be positive", d.field, d.value))
 		}
 	}
-	if o.LeaseDuration < time.Second {
-		errs = append(errs, fmt.Errorf("LeaseDuration %s is shorter than 1s", o.LeaseDuration))
+	if err := leader.ValidateLeaseDuration(o.LeaseDuration); err != nil {
+		errs = append(errs, fmt.Errorf("LeaseDuration: %w", err))
 	}
 	if o.RenewDeadline >= o.LeaseDuration {
 		errs = append(errs, fmt.Errorf("RenewDeadline %s must be shorter than LeaseDuration %s", o.RenewDeadline, o.LeaseDuration))
 	}
+	if o.RenewDeadline <= time.Duration(leaderelection.JitterFactor*float64(o.RetryPeriod)) {
+		errs = append(errs, fmt.Errorf("RenewDeadline %s must be longer than %v times RetryPeriod %s",
+			o.RenewDeadline, leaderelection.JitterFactor, o.RetryPeriod))
+	}
 	return errors.Join(errs...)
+}
+
+// validPort reports whether port is a decimal number from 1 to 65535.
+func validPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535 && strconv.Itoa(n) == port
+}
+
+// longLabel returns the first DNS label of host longer than 63 characters, or "" if there is none
+// or host is an IP address.
+func longLabel(host string) string {
+	if net.ParseIP(host) != nil {
+		return ""
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) > validation.DNS1123LabelMaxLength {
+			return label
+		}
+	}
+	return ""
 }

@@ -117,16 +117,21 @@ func compileRules(s *structuralschema.Structural, path *field.Path) error {
 	return nil
 }
 
-// schemaKeys are the keys JSONSchemaProps knows; json.Unmarshal silently drops any other.
-var schemaKeys = func() map[string]bool {
+// schemaKeys are the keys JSONSchemaProps knows, and ruleKeys the keys of one
+// x-kubernetes-validations entry; json.Unmarshal silently drops any other.
+var (
+	schemaKeys = jsonKeys(reflect.TypeFor[apiextensionsv1.JSONSchemaProps]())
+	ruleKeys   = jsonKeys(reflect.TypeFor[apiextensionsv1.ValidationRule]())
+)
+
+func jsonKeys(t reflect.Type) map[string]bool {
 	keys := map[string]bool{}
-	t := reflect.TypeFor[apiextensionsv1.JSONSchemaProps]()
 	for i := range t.NumField() {
 		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
 		keys[name] = true
 	}
 	return keys
-}()
+}
 
 // checkKeys rejects unknown keys in the schema v and in every schema nested in it. It walks the raw
 // JSON because items, additionalProperties and friends decode with their own json.Unmarshal, so
@@ -139,6 +144,15 @@ func checkKeys(v any, path *field.Path) error {
 	for _, k := range slices.Sorted(maps.Keys(m)) {
 		if !schemaKeys[k] {
 			return fmt.Errorf("%s: unknown schema keyword %q", path, k)
+		}
+	}
+	rules, _ := m["x-kubernetes-validations"].([]any)
+	for i, r := range rules {
+		rule, _ := r.(map[string]any)
+		for _, k := range slices.Sorted(maps.Keys(rule)) {
+			if !ruleKeys[k] {
+				return fmt.Errorf("%s: unknown CEL rule field %q", path.Child("x-kubernetes-validations").Index(i), k)
+			}
 		}
 	}
 	// Each of these holds a schema or a list of schemas.

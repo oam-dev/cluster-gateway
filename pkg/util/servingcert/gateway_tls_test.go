@@ -269,11 +269,18 @@ func TestStartBackgroundReconciler(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(apiService).Build()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	certDir := t.TempDir()
 	svc := &Service{Namespace: "default", Name: "gateway-service"}
-	go StartBackgroundReconciler(ctx, c, "default", "gateway-tls", svc, DefaultAPIServiceName, certDir, 20*time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		StartBackgroundReconciler(ctx, c, "default", "gateway-tls", svc, DefaultAPIServiceName, certDir, 20*time.Millisecond)
+	}()
+	// Registered after TempDir, so it runs first: the reconciler stops before certDir is removed.
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 
 	require.Eventually(t, func() bool {
 		certFile := filepath.Join(certDir, CertKey)

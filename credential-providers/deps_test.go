@@ -18,9 +18,14 @@ func goList(args ...string) []string {
 }
 
 var _ = Describe("module dependencies", func() {
-	It("has no cloud SDK in the module's dependency graph", func() {
-		for _, dep := range goList("-deps", "./...") {
-			for _, cloud := range []string{"github.com/aws/", "cloud.google.com/", "github.com/Azure/"} {
+	It("has no cloud SDK in the module's dependency graph, test imports included", func() {
+		clouds := []string{
+			"github.com/aws/", "cloud.google.com/", "google.golang.org/api/", "github.com/Azure/",
+			"github.com/aliyun/", "github.com/alibabacloud-go/", "github.com/tencentcloud/",
+			"github.com/oracle/oci-go-sdk", "github.com/IBM/", "github.com/huaweicloud/",
+		}
+		for _, dep := range goList("-deps", "-test", "./...") {
+			for _, cloud := range clouds {
 				Expect(dep).NotTo(ContainSubstring(cloud))
 			}
 		}

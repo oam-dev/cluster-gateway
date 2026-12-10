@@ -59,8 +59,6 @@ func (c *clients) get(provider string, reg *registration) (*grpc.ClientConn, *Er
 			pc.seq = max(pc.seq, reg.seq)
 			return pc.cc, nil
 		}
-		_ = pc.cc.Close() // calls still running on the old connection fail as Canceled
-		delete(c.conns, provider)
 	}
 
 	notRegistered := func(format string, args ...any) *Error {
@@ -73,6 +71,11 @@ func (c *clients) get(provider string, reg *registration) (*grpc.ClientConn, *Er
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(reg.ca) {
 		return nil, notRegistered("CA holds no PEM certificate")
+	}
+	// Checked before the old connection is closed, so a malformed newer registration leaves it in place.
+	if pc := c.conns[provider]; pc != nil {
+		_ = pc.cc.Close() // calls still running on the old connection fail as Canceled
+		delete(c.conns, provider)
 	}
 	cc, err := grpc.NewClient(reg.endpoint, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
 		RootCAs:    pool,

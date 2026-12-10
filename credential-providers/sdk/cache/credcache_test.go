@@ -185,6 +185,49 @@ var _ = Describe("Credentials", func() {
 		Entry("Clear", func() { creds.Clear() }),
 	)
 
+	DescribeTable("does not store a mint that was in flight when entries were removed",
+		func(remove func()) {
+			release := make(chan struct{})
+			started := make(chan struct{})
+			mint = func(context.Context) (string, time.Time, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+					<-release
+				}
+				return value, exp(), nil
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := get()
+				done <- err
+			}()
+			Eventually(started).Should(BeClosed())
+			remove()
+			close(release)
+			Eventually(done).Should(Receive(BeNil()))
+
+			_, fromCache, err := get()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fromCache).To(BeFalse())
+			Expect(calls.Load()).To(BeEquivalentTo(2))
+		},
+		Entry("Drop", func() { creds.Drop(key) }),
+		Entry("Clear", func() { creds.Clear() }),
+	)
+
+	It("evicts expired entries of other keys when it stores a new one", func() {
+		_, _, err := get()
+		Expect(err).NotTo(HaveOccurred())
+		clk.Step(15 * time.Minute)
+		other := NewKey("c2", []byte(`{"role":"a"}`))
+		_, _, err = creds.Get(context.Background(), other, mint)
+		Expect(err).NotTo(HaveOccurred())
+		_, ok := creds.lookup(key)
+		Expect(ok).To(BeFalse(), "the expired entry of c1 is gone")
+		_, ok = creds.lookup(other)
+		Expect(ok).To(BeTrue())
+	})
+
 	It("finishes the mint for other waiters when the first caller is cancelled", func() {
 		release := make(chan struct{})
 		mintCtx := make(chan context.Context, 1)

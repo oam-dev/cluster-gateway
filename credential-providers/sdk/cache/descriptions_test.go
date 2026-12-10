@@ -116,4 +116,31 @@ var _ = Describe("Descriptions", func() {
 		Eventually(results).Should(Receive(Equal("shared")))
 		Expect(calls.Load()).To(BeEquivalentTo(1))
 	})
+
+	It("does not store a describe that was in flight when Clear ran", func() {
+		release := make(chan struct{})
+		started := make(chan struct{})
+		inner := describe
+		describe = func(ctx context.Context) (string, error) {
+			if calls.Load() == 0 {
+				close(started)
+				<-release
+			}
+			return inner(ctx)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, _, _, err := get(5 * time.Minute)
+			done <- err
+		}()
+		Eventually(started).Should(BeClosed())
+		descs.Clear()
+		close(release)
+		Eventually(done).Should(Receive(BeNil()))
+
+		v, _, fromCache, err := get(5 * time.Minute)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("d2"))
+		Expect(fromCache).To(BeFalse())
+	})
 })

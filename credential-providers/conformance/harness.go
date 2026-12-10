@@ -12,9 +12,9 @@ import (
 // also make the provider's HealthChecker.Check fail; the suite does not rely on health while
 // the cloud is down.
 type FakeCloud interface {
-	Refuse()          // the next cloud calls are refused
-	MakeUnavailable() // the next cloud calls fail as unavailable
-	Reset()           // back to normal
+	Refuse()          // cloud calls are refused until Reset
+	MakeUnavailable() // cloud calls fail as unavailable until Reset
+	Reset()           // ends Refuse and MakeUnavailable
 	// Calls returns the number of credential mints the cloud was asked for so far, failed ones
 	// included. The specs only compare it where every mint succeeds or none reaches the cloud.
 	Calls() int

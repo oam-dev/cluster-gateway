@@ -19,4 +19,5 @@ test:
 
 lint:
 	go vet ./...
-	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run; fi
+	@command -v golangci-lint >/dev/null 2>&1 || { echo "golangci-lint is not installed: see https://golangci-lint.run/welcome/install/" >&2; exit 1; }
+	golangci-lint run

@@ -17,6 +17,16 @@ import (
 // LeaseName returns the name of the provider's Lease.
 func LeaseName(provider string) string { return "credential-provider-" + provider }
 
+// ValidateLeaseDuration rejects a lease client-go cannot record exactly. client-go stores the
+// lease in whole seconds and truncates the rest, so other instances would see a shorter lease
+// than this one holds and two instances could lead.
+func ValidateLeaseDuration(d time.Duration) error {
+	if d < time.Second || d%time.Second != 0 {
+		return fmt.Errorf("leaseDuration %s must be a whole number of seconds: client-go stores the lease in whole seconds, so any other value lets two instances lead", d)
+	}
+	return nil
+}
+
 // Config configures Run.
 type Config struct {
 	Client        kubernetes.Interface
@@ -35,8 +45,8 @@ type Config struct {
 // Run blocks until ctx ends. After losing the Lease it tries to acquire it again.
 // It releases the Lease when ctx ends.
 func Run(ctx context.Context, c Config) error {
-	if c.LeaseDuration < time.Second {
-		return fmt.Errorf("leaseDuration %s is shorter than 1s: client-go stores the lease in whole seconds, so a shorter lease lets two instances lead", c.LeaseDuration)
+	if err := ValidateLeaseDuration(c.LeaseDuration); err != nil {
+		return err
 	}
 	for ctx.Err() == nil {
 		if err := runOnce(ctx, c); err != nil {

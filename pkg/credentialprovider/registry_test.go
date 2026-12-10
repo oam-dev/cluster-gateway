@@ -135,6 +135,21 @@ var _ = Describe("registry", func() {
 		Expect(third.resourceVersion).To(Equal("2"))
 	})
 
+	It("parses a malformed registration once per resourceVersion", func() {
+		bad := func(d map[string][]byte) { d[sdkreg.KeySchema] = []byte(`{"type":"string"}`) }
+		secrets = []*corev1.Secret{registrationSecret("a", "1", bad)}
+		_, first := reg.lookup(context.Background(), "aws")
+		Expect(first).To(HaveOccurred())
+
+		_, second := reg.lookup(context.Background(), "aws")
+		Expect(second).To(BeIdenticalTo(first))
+
+		secrets = []*corev1.Secret{registrationSecret("a", "2", nil)}
+		r, err := reg.lookup(context.Background(), "aws")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(r.resourceVersion).To(Equal("2"))
+	})
+
 	It("parses again when the Secret was replaced under the same name and resourceVersion", func() {
 		first := registrationSecret("a", "1", nil)
 		first.UID = "uid-1"

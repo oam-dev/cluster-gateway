@@ -29,7 +29,8 @@ type registration struct {
 	resourceVersion string
 	secretName      string
 	secretUID       types.UID
-	seq             uint64 // order of the listing it came from: a higher seq was listed later, so it is not older
+	err             error  // set when the Secret did not parse; kept so a bad Secret version is parsed once
+	seq             uint64 // order in which its lookup started: a higher seq started listing later, so its listing is not older
 }
 
 // registry parses registration Secrets, reusing a parse while the Secret's name, UID and resourceVersion stay the same.
@@ -71,19 +72,25 @@ func (r *registry) lookup(ctx context.Context, provider string) (*registration, 
 	cached := r.parsed[provider]
 	r.mu.Unlock()
 	if cached != nil && cached.secretName == s.Name && cached.secretUID == s.UID && cached.resourceVersion == s.ResourceVersion {
+		if cached.err != nil {
+			return nil, cached.err
+		}
 		return cached, nil
 	}
 
 	reg, err := parseRegistration(provider, s)
 	if err != nil {
-		return nil, err
+		reg = &registration{resourceVersion: s.ResourceVersion, secretName: s.Name, secretUID: s.UID, err: err}
 	}
 	reg.seq = seq
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// A lookup that listed earlier and finishes later must not replace what a later listing stored.
+	// A lookup that started earlier and finishes later must not replace what a later lookup stored.
 	if cur := r.parsed[provider]; cur == nil || cur.seq < seq {
 		r.parsed[provider] = reg
+	}
+	if reg.err != nil {
+		return nil, reg.err
 	}
 	return reg, nil
 }

@@ -10,8 +10,9 @@ import (
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk"
 )
 
-// Schema is the provider-config the fake provider accepts.
-const Schema = `{"type":"object","additionalProperties":false,"required":["clusterName"],"properties":{"clusterName":{"type":"string","minLength":1}}}`
+// Schema is the provider-config the fake provider accepts. clusterName becomes part of the
+// endpoint host, so the schema limits it to a DNS label.
+const Schema = `{"type":"object","additionalProperties":false,"required":["clusterName"],"properties":{"clusterName":{"type":"string","minLength":1,"maxLength":63,"pattern":"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}}}`
 
 var (
 	_ sdk.Provider      = (*Provider)(nil)
@@ -28,12 +29,14 @@ type config struct {
 // Cloud.Deny keys on the request's Cluster.
 type Provider struct {
 	Cloud     *Cloud
-	TokenLife time.Duration // default 14m
+	TokenLife time.Duration // zero or less: 14m
 }
+
+const defaultTokenLife = 14 * time.Minute
 
 // NewProvider returns a Provider on cloud whose tokens live 14 minutes.
 func NewProvider(cloud *Cloud) *Provider {
-	return &Provider{Cloud: cloud, TokenLife: 14 * time.Minute}
+	return &Provider{Cloud: cloud, TokenLife: defaultTokenLife}
 }
 
 // Schema returns the Schema constant.
@@ -45,7 +48,11 @@ func (p *Provider) GetCredential(_ context.Context, req sdk.CredentialRequest) (
 	if err != nil {
 		return sdk.Credential{}, err
 	}
-	token, expiry, err := p.Cloud.mint(cfg.ClusterName, p.TokenLife)
+	life := p.TokenLife
+	if life <= 0 {
+		life = defaultTokenLife
+	}
+	token, expiry, err := p.Cloud.mint(cfg.ClusterName, life)
 	if err != nil {
 		return sdk.Credential{}, classify(err)
 	}

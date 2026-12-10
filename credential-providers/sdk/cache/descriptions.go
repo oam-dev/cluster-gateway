@@ -20,6 +20,8 @@ type Descriptions[V any] struct {
 	group   singleflight.Group
 	mu      sync.Mutex
 	entries map[Key]description[V]
+	// gen counts Clear calls; a describe that started before one does not store.
+	gen uint64
 }
 
 func NewDescriptions[V any](clk clock.Clock) *Descriptions[V] {
@@ -48,6 +50,9 @@ func (d *Descriptions[V]) Get(ctx context.Context, key Key, maxAge time.Duration
 		if e, ok := d.cached(key, maxAge); ok {
 			return e, nil
 		}
+		d.mu.Lock()
+		gen := d.gen
+		d.mu.Unlock()
 		observedAt := d.clk.Now()
 		v, err := describe(dctx)
 		if err != nil {
@@ -56,7 +61,9 @@ func (d *Descriptions[V]) Get(ctx context.Context, key Key, maxAge time.Duration
 		e := description[V]{v: v, observedAt: observedAt}
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		d.entries[key] = e
+		if d.gen == gen {
+			d.entries[key] = e
+		}
 		return e, nil
 	})
 	return r.v, r.observedAt, r.fromCache, err
@@ -65,5 +72,6 @@ func (d *Descriptions[V]) Get(ctx context.Context, key Key, maxAge time.Duration
 func (d *Descriptions[V]) Clear() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.gen++
 	clear(d.entries)
 }

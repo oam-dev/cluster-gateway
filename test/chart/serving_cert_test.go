@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	secretNamespace   = "vela-system"
+	secretNamespace   = "open-cluster-management-credentials"
 	servingCertRole   = "cluster-gateway-serving-cert"
 	servingCertDir    = "/var/run/cluster-gateway/serving-cert"
 	readerClusterRole = "open-cluster-management:cluster-gateway:managedcluster-reader"
@@ -156,6 +156,8 @@ var _ = Describe("Serving certificate", func() {
 		Expect(gatewayArgs(objs)).NotTo(ContainElement(HavePrefix("--cluster-gateway-apiservice")))
 		Expect(apiServiceRules(objs)).To(HaveLen(1))
 		Expect(apiServiceRules(objs)[0].ResourceNames).To(Equal([]string{apiServiceName}))
+		Expect(find(objs, "APIService", apiServiceName)).To(HaveLen(1))
+		Expect(find(objs, "APIService", "v1beta1.cluster.core.oam.dev")).To(BeEmpty())
 	})
 
 	It("renders none of it when tls.autoGenerateCert is false", func() {

@@ -156,8 +156,8 @@ func (r *Resolver) redescribe(ctx context.Context, reg *registration, req Reques
 	}
 	changed := false
 	r.cache.update(s, key, func(cur *entry) {
-		if !moved && cur.access.Endpoint != a.endpoint {
-			return // another describe moved the cluster meanwhile; this answer has no credential for the old endpoint
+		if cur.access.Endpoint != old.access.Endpoint {
+			return // another describe moved the cluster meanwhile; this answer is older than the one applied
 		}
 		endpoint, ca := cur.access.Endpoint, cur.access.CA
 		cur.described(a, now, set.retention)

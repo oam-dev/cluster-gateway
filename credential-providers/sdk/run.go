@@ -186,7 +186,16 @@ func Run(ctx context.Context, p Provider, o Options) error {
 					cctx, cancel := context.WithTimeout(lctx, o.HealthCheckInterval)
 					defer cancel()
 					result := make(chan error, 1)
-					go func() { result <- hc.Check(cctx) }()
+					go func() {
+						// A panicking Check counts as a failed check instead of crashing the process.
+						// The panic value is not logged: it may hold a credential.
+						defer func() {
+							if r := recover(); r != nil {
+								result <- errors.New("provider health check panicked")
+							}
+						}()
+						result <- hc.Check(cctx)
+					}()
 					select {
 					case err := <-result:
 						if err != nil {
@@ -247,7 +256,7 @@ func Run(ctx context.Context, p Provider, o Options) error {
 
 func certSource(o Options) (servingcert.Source, error) {
 	if o.CertFile != "" {
-		return servingcert.NewFromFiles(o.CertFile, o.KeyFile, o.CAFile, certPollInterval)
+		return servingcert.NewFromFiles(o.CertFile, o.KeyFile, o.CAFile, certPollInterval, o.Logger)
 	}
 	host, _, _ := net.SplitHostPort(o.AdvertiseAddress) // checked by validate
 	return servingcert.NewSelfSigned([]string{host})

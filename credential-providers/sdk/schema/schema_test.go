@@ -110,6 +110,8 @@ var _ = Describe("Validator", func() {
 		Entry("unknown keyword under patternProperties", `{"type":"object","patternProperties":{"^a":{"bogus":1}}}`, `"bogus"`),
 		Entry("unknown keyword under definitions", `{"type":"object","definitions":{"a":{"bogus":1}}}`, `"bogus"`),
 		Entry("unknown keyword under dependencies", `{"type":"object","dependencies":{"a":{"bogus":1}}}`, `"bogus"`),
+		Entry("unknown field in a CEL rule", `{"type":"object","x-kubernetes-validations":[{"rule":"true","mesage":"typo"}]}`, `"mesage"`),
+		Entry("unknown field in a nested CEL rule", `{"type":"object","properties":{"a":{"type":"string","x-kubernetes-validations":[{"rule":"true","bogus":1}]}}}`, `"bogus"`),
 		Entry("a rule using oldSelf",
 			`{"type":"object","properties":{"region":{"type":"string","x-kubernetes-validations":[{"rule":"self == oldSelf"}]}}}`, "oldSelf"),
 		Entry("a messageExpression using oldSelf",

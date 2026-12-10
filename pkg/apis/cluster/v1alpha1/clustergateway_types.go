@@ -84,7 +84,8 @@ const (
 	CredentialTypeDynamic CredentialType = "Dynamic"
 	// CredentialTypeProvider means that a registered credential provider
 	// returns the endpoint, the CA and a short-lived credential of the
-	// cluster on each proxied request. They are never stored.
+	// cluster. The gateway caches them in memory for the requests that
+	// follow, fetches them again as they age, and never persists them.
 	CredentialTypeProvider CredentialType = "Provider"
 )
 

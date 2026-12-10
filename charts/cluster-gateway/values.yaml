@@ -5,12 +5,14 @@ tag:
 
 # Number of replicas
 replicas: 1
-# Labels added to every rendered object and to the pod template, never to a selector
+# Labels added to every rendered object and to the pod template, never to a selector.
+# The Deployment and its pods keep app: gateway, which the selectors use.
 commonLabels: {}
 # A secured namespace for reading cluster secrets
-secretNamespace: vela-system
-# Create secretNamespace. Leave false when it already exists, such as vela-system
-createSecretNamespace: false
+secretNamespace: open-cluster-management-credentials
+# Create secretNamespace. Set false only for a namespace that something else manages, such as
+# vela-system; on an existing release that makes Helm delete the Namespace it created before
+createSecretNamespace: true
 
 ocmIntegration:
   enabled: false

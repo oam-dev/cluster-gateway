@@ -310,6 +310,19 @@ var _ = Describe("Resolver", func() {
 		expectCalls(1, 2)
 	})
 
+	It("refreshes a credential that lives less than five seconds at its expiry, not after it", func() {
+		prov.set(func() { prov.provider.TokenLife = 3 * time.Second })
+		first := mustResolve(request())
+
+		clk.Step(2 * time.Second)
+		Expect(mustResolve(request())).To(Equal(first))
+		expectCalls(1, 1)
+
+		clk.Step(time.Second)
+		Expect(mustResolve(request()).Token).NotTo(Equal(first.Token))
+		expectCalls(1, 2)
+	})
+
 	It("keys the cache on the canonical config", func() {
 		mustResolve(requestFor(`{"clusterName":"spoke","region":"a"}`))
 		mustResolve(requestFor(`{"region":"a",  "clusterName":"spoke"}`))
@@ -443,6 +456,7 @@ var _ = Describe("Resolver", func() {
 			resolveError(request(), reason)
 		},
 		Entry("PERMISSION_DENIED", func() { cloud.Refuse() }, ReasonAccessDenied),
+		Entry("PERMISSION_DENIED from Authorize", func() { cloud.Deny("spoke") }, ReasonAccessDenied),
 		Entry("INVALID_ARGUMENT", func() {
 			prov.set(func() { prov.credentialErr = status.Error(codes.InvalidArgument, "invalid provider config") })
 		}, ReasonConfigInvalid),
