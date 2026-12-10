@@ -126,6 +126,8 @@ func main() {
 | `CertSecretName` | `--serving-cert-secret` | `credential-provider-<name>-serving-cert` | The Secret that holds the serving certificate when no TLS files are set. See [Serving certificate](#serving-certificate). |
 | `CertLifetime` | `--serving-cert-validity` | 8760h (1 year) | Validity of a serving certificate the leader issues. Not longer than `CALifetime`. |
 | `CALifetime` | `--ca-validity` | 87600h (10 years) | Validity of a CA the leader creates. |
+| `MaxConnectionAge` | `--max-connection-age` | 5m | How long a client connection may live before the pod sends GOAWAY (gRPC adds up to 10% jitter). The client connects again through the Service, so connections spread across the pods, and a pod that is not ready loses its connections within this time. |
+| `MaxConnectionAgeGrace` | `--max-connection-age-grace` | 15s | How long calls still running on an aged connection may take before it is closed. Keep it above the caller's call timeout (10s in cluster-gateway). |
 | `ShutdownDelay` | `--shutdown-delay` | 5s | How long a stopping pod keeps answering, reported `NOT_SERVING`, before it closes its connections. |
 | `LeaseDuration` | `--leader-elect-lease-duration` | 15s | At least 1s. |
 | `RenewDeadline` | `--leader-elect-renew-deadline` | 10s | Must be shorter than the lease duration. |
@@ -160,6 +162,8 @@ livenessProbe:
 ```
 
 The leader of the Lease `credential-provider-<name>` does two more things: it keeps the serving certificate Secret valid, and it writes the registration Secret. A new leader writes the same registration, because the endpoint is the Service and the CA comes from the shared Secret, so a leader change does not change what cluster-gateway sees.
+
+One cluster-gateway connection reaches one pod. Every `MaxConnectionAge` the pod asks the client to connect again, so the load spreads across the pods, and a pod that turned not ready stops getting calls within that time even on connections it already had.
 
 Each pod keeps its own credential and description caches. Two pods may each call the cloud for the same cluster; the answer does not depend on which pod gives it.
 

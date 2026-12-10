@@ -42,11 +42,18 @@ type Options struct {
 	CertLifetime              time.Duration // of a certificate in CertSecretName; default 1 year
 	CALifetime                time.Duration // of a CA in CertSecretName; default 10 years
 	ShutdownDelay             time.Duration // default 5s; how long a stopping pod still serves before GOAWAY
-	LeaseDuration             time.Duration // default 15s
-	RenewDeadline             time.Duration // default 10s
-	RetryPeriod               time.Duration // default 2s
-	HealthCheckInterval       time.Duration // default 30s
-	ExtraRegistrationData     map[string]string
+	// MaxConnectionAge is how long a client connection may live before the server sends GOAWAY
+	// (gRPC adds up to 10% jitter). The client then connects again through the Service, so the
+	// connections spread across the pods and leave a pod that is not ready. Default 5m.
+	MaxConnectionAge time.Duration
+	// MaxConnectionAgeGrace is how long calls still running on such a connection may take before
+	// the server closes it. Default 15s, above cluster-gateway's 10s call timeout.
+	MaxConnectionAgeGrace time.Duration
+	LeaseDuration         time.Duration // default 15s
+	RenewDeadline         time.Duration // default 10s
+	RetryPeriod           time.Duration // default 2s
+	HealthCheckInterval   time.Duration // default 30s
+	ExtraRegistrationData map[string]string
 
 	// Seams for tests and the conformance suite. Leave nil in production.
 	KubeClient     kubernetes.Interface // default: in-cluster client
@@ -71,6 +78,8 @@ func BindFlags(fs *pflag.FlagSet, o *Options) {
 	fs.StringVar(&o.CertSecretName, "serving-cert-secret", o.CertSecretName, "Secret that holds the serving certificate when no --tls-cert-file is set; the leader keeps it valid (default \"credential-provider-<name>-serving-cert\")")
 	fs.DurationVar(&o.CertLifetime, "serving-cert-validity", o.CertLifetime, "validity of a serving certificate the leader issues (default 8760h)")
 	fs.DurationVar(&o.CALifetime, "ca-validity", o.CALifetime, "validity of a CA the leader creates (default 87600h)")
+	fs.DurationVar(&o.MaxConnectionAge, "max-connection-age", o.MaxConnectionAge, "how long a client connection may live before the server asks the client to connect again (default 5m)")
+	fs.DurationVar(&o.MaxConnectionAgeGrace, "max-connection-age-grace", o.MaxConnectionAgeGrace, "how long calls still running on an aged connection may take before it is closed (default 15s)")
 	fs.DurationVar(&o.ShutdownDelay, "shutdown-delay", o.ShutdownDelay, "how long a stopping pod keeps serving, reported NOT_SERVING, before it closes its connections (default 5s)")
 	fs.DurationVar(&o.LeaseDuration, "leader-elect-lease-duration", o.LeaseDuration, "leader Lease duration (default 15s)")
 	fs.DurationVar(&o.RenewDeadline, "leader-elect-renew-deadline", o.RenewDeadline, "leader renew deadline (default 10s)")
@@ -95,6 +104,12 @@ func (o *Options) setDefaults() {
 	}
 	if o.CertSecretName == "" {
 		o.CertSecretName = fmt.Sprintf("credential-provider-%s-serving-cert", o.Name)
+	}
+	if o.MaxConnectionAge == 0 {
+		o.MaxConnectionAge = 5 * time.Minute
+	}
+	if o.MaxConnectionAgeGrace == 0 {
+		o.MaxConnectionAgeGrace = 15 * time.Second
 	}
 	if o.ShutdownDelay == 0 {
 		o.ShutdownDelay = 5 * time.Second
@@ -185,6 +200,9 @@ func (o *Options) validate() error {
 		if err := (servingcert.Lifetimes{Cert: o.CertLifetime, CA: o.CALifetime}).Validate(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if o.MaxConnectionAge < 0 || o.MaxConnectionAgeGrace < 0 {
+		errs = append(errs, fmt.Errorf("MaxConnectionAge %s and MaxConnectionAgeGrace %s must not be negative", o.MaxConnectionAge, o.MaxConnectionAgeGrace))
 	}
 	if o.ShutdownDelay < 0 {
 		errs = append(errs, fmt.Errorf("ShutdownDelay %s must not be negative", o.ShutdownDelay))

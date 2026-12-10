@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
@@ -71,10 +72,18 @@ func Run(ctx context.Context, p Provider, o Options) error {
 	st := &servingState{health: hs, certs: certs, logger: o.Logger}
 	st.update(func() {})
 
-	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
-		GetCertificate: certs.GetCertificate,
-		MinVersion:     tls.VersionTLS12,
-	})))
+	server := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(&tls.Config{
+			GetCertificate: certs.GetCertificate,
+			MinVersion:     tls.VersionTLS12,
+		})),
+		// A client connection reaches one pod through the Service. Ageing it out makes the client
+		// connect again, so connections spread across the pods and leave a pod that is not ready.
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			MaxConnectionAge:      o.MaxConnectionAge,
+			MaxConnectionAgeGrace: o.MaxConnectionAgeGrace,
+		}),
+	)
 	v1alpha1.RegisterCredentialProviderServer(server, svc)
 	healthpb.RegisterHealthServer(server, hs)
 	healthServer := grpc.NewServer()

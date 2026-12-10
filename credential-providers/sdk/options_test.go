@@ -35,6 +35,8 @@ var _ = Describe("Options", func() {
 		Expect(o.HealthCheckInterval).To(Equal(30 * time.Second))
 		Expect(o.CertSecretName).To(Equal("credential-provider-aws-serving-cert"))
 		Expect(o.ShutdownDelay).To(Equal(5 * time.Second))
+		Expect(o.MaxConnectionAge).To(Equal(5 * time.Minute))
+		Expect(o.MaxConnectionAgeGrace).To(Equal(15 * time.Second))
 		Expect(o.CertLifetime).To(BeZero(), "zero means servingcert.DefaultLifetimes")
 		Expect(o.Clock).To(Equal(clock.RealClock{}))
 		Expect(o.Logger).To(BeIdenticalTo(slog.Default()))
@@ -115,6 +117,8 @@ var _ = Describe("Options", func() {
 		Entry("CertFile and KeyFile without CAFile", func(o *Options) { o.CertFile, o.KeyFile = "tls.crt", "tls.key" }, "CAFile"),
 		Entry("CertSecretName not a Secret name", func(o *Options) { o.CertSecretName = "Not_A_Name" }, "CertSecretName"),
 		Entry("certificate lifetime longer than the CA", func(o *Options) { o.CertLifetime, o.CALifetime = 2*time.Hour, time.Hour }, "longer than the CA"),
+		Entry("negative MaxConnectionAge", func(o *Options) { o.MaxConnectionAge = -time.Second }, "MaxConnectionAge"),
+		Entry("negative MaxConnectionAgeGrace", func(o *Options) { o.MaxConnectionAgeGrace = -time.Second }, "MaxConnectionAgeGrace"),
 		Entry("negative ShutdownDelay", func(o *Options) { o.ShutdownDelay = -time.Second }, "ShutdownDelay"),
 		Entry("renew deadline equal to lease duration", func(o *Options) {
 			o.LeaseDuration, o.RenewDeadline = 5*time.Second, 5*time.Second
@@ -154,6 +158,7 @@ var _ = Describe("Options", func() {
 			"advertise-address", "deployment-name", "tls-cert-file", "tls-key-file", "tls-ca-file",
 			"leader-elect-lease-duration", "leader-elect-renew-deadline", "leader-elect-retry-period",
 			"health-check-interval", "serving-cert-secret", "serving-cert-validity", "ca-validity", "shutdown-delay",
+			"max-connection-age", "max-connection-age-grace",
 		))
 
 		Expect(fs.Parse([]string{"--name=aws", "--allowed-caller=x", "--leader-elect-lease-duration=20s"})).To(Succeed())

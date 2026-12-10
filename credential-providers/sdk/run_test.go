@@ -560,6 +560,32 @@ var _ = Describe("Run", func() {
 		Expect(cred.GetToken()).To(Equal(testToken))
 	})
 
+	It("ages a client connection out with GOAWAY after MaxConnectionAge, and the client connects again", func() {
+		o := runOptions(client, "a")
+		o.MaxConnectionAge, o.MaxConnectionAgeGrace = 500*time.Millisecond, 200*time.Millisecond
+		in := startRun(&runProvider{}, o)
+		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
+		var dials atomic.Int32
+		conn, err := grpc.NewClient("passthrough:///bufnet",
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				dials.Add(1)
+				return in.lis.DialContext(ctx)
+			}),
+			grpc.WithTransportCredentials(tlsCreds(registeredCA(client)())))
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(conn.Close)
+
+		_, err = getCredential(conn)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dials.Load()).To(BeEquivalentTo(1))
+		// Calls keep working across the GOAWAYs; each one needs a new connection.
+		Eventually(func() int32 {
+			_, err := getCredential(conn)
+			Expect(err).NotTo(HaveOccurred())
+			return dials.Load()
+		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(BeNumerically(">=", 3))
+	})
+
 	It("keeps answering for ShutdownDelay after ctx ends while it reports NOT_SERVING", func() {
 		o := runOptions(client, "a")
 		o.ShutdownDelay = time.Second
