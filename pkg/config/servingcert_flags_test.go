@@ -11,8 +11,10 @@ import (
 var _ = Describe("Serving certificate flags", func() {
 	BeforeEach(func() {
 		secret, service, apiService, certDir, period := ClusterGatewayTLSSecret, ClusterGatewayService, ClusterGatewayAPIService, ClusterGatewayCertDir, ClusterGatewayTLSResyncPeriod
+		deployment := ClusterGatewayDeployment
 		DeferCleanup(func() {
 			ClusterGatewayTLSSecret, ClusterGatewayService, ClusterGatewayAPIService, ClusterGatewayCertDir, ClusterGatewayTLSResyncPeriod = secret, service, apiService, certDir, period
+			ClusterGatewayDeployment = deployment
 		})
 	})
 
@@ -44,7 +46,14 @@ var _ = Describe("Serving certificate flags", func() {
 		Entry(nil, "--cluster-gateway-apiservice", "v1beta1.cluster.core.oam.dev"),
 		Entry(nil, "--cluster-gateway-cert-dir", "/var/run/serving-cert"),
 		Entry(nil, "--cluster-gateway-tls-resync-period", "5m"),
+		Entry(nil, "--cluster-gateway-deployment", "vela-system/gateway-deployment"),
 	)
+
+	It("refuse a malformed --cluster-gateway-deployment", func() {
+		Expect(parse("--cluster-gateway-tls-secret=vela-system/cluster-gateway-tls", "--cluster-gateway-deployment=a/b/c")).To(Succeed())
+
+		Expect(ValidateServingCert()).To(MatchError(ContainSubstring("--cluster-gateway-deployment")))
+	})
 
 	It("name the first dependent flag in a fixed order when several are set", func() {
 		Expect(parse(
@@ -75,6 +84,7 @@ var _ = Describe("Serving certificate flags", func() {
 			"--cluster-gateway-apiservice=v1beta1.cluster.core.oam.dev",
 			"--cluster-gateway-cert-dir=/var/run/serving-cert",
 			"--cluster-gateway-tls-resync-period=5m",
+			"--cluster-gateway-deployment=vela-system/gateway-deployment",
 		)).To(Succeed())
 
 		Expect(ValidateServingCert()).To(Succeed())

@@ -24,9 +24,16 @@ var docSeparator = regexp.MustCompile(`(?m)^---[ \t]*$`)
 // empty) and returns the decoded objects. A missing helm fails the spec.
 func render(namespace, valuesYAML string) []unstructured.Unstructured {
 	GinkgoHelper()
+	return renderWith(namespace, valuesYAML)
+}
+
+// renderWith is render with extra helm arguments, such as --dry-run=server and --kubeconfig for a render
+// whose lookup calls see a cluster.
+func renderWith(namespace, valuesYAML string, extra ...string) []unstructured.Unstructured {
+	GinkgoHelper()
 	helm, err := exec.LookPath("helm")
 	Expect(err).NotTo(HaveOccurred(), "helm was not found on the PATH")
-	args := []string{"template", "gateway", chartDir, "-n", namespace}
+	args := append([]string{"template", "gateway", chartDir, "-n", namespace}, extra...)
 	if valuesYAML != "" {
 		file := filepath.Join(GinkgoT().TempDir(), "values.yaml")
 		Expect(os.WriteFile(file, []byte(valuesYAML), 0o600)).To(Succeed())

@@ -25,6 +25,11 @@ var (
 
 	// ClusterGatewayTLSResyncPeriod is the interval between background renewal and caBundle repair cycles.
 	ClusterGatewayTLSResyncPeriod = defaultClusterGatewayTLSResyncPeriod
+
+	// ClusterGatewayDeployment is the [namespace/]name of the gateway's own Deployment. When set, the gateway
+	// switches an APIService that is still in insecure TLS mode to verified TLS only after that Deployment has
+	// finished its rollout, so no request reaches a pod that still serves an older, untrusted certificate.
+	ClusterGatewayDeployment string
 )
 
 const (
@@ -67,6 +72,7 @@ func ValidateServingCert() error {
 			{"--cluster-gateway-apiservice", ClusterGatewayAPIService != defaultClusterGatewayAPIService},
 			{"--cluster-gateway-cert-dir", len(ClusterGatewayCertDir) > 0},
 			{"--cluster-gateway-tls-resync-period", ClusterGatewayTLSResyncPeriod != defaultClusterGatewayTLSResyncPeriod},
+			{"--cluster-gateway-deployment", len(ClusterGatewayDeployment) > 0},
 		} {
 			if f.set {
 				return fmt.Errorf("%s can only be set when --cluster-gateway-tls-secret is configured", f.flag)
@@ -89,6 +95,11 @@ func ValidateServingCert() error {
 	if ClusterGatewayTLSResyncPeriod <= 0 {
 		return fmt.Errorf("--cluster-gateway-tls-resync-period must be greater than 0")
 	}
+	if len(ClusterGatewayDeployment) > 0 {
+		if _, _, err := ParseNamespacedName(ClusterGatewayDeployment, SecretNamespace); err != nil {
+			return fmt.Errorf("invalid --cluster-gateway-deployment: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -106,4 +117,9 @@ func AddServingCertFlags(set *pflag.FlagSet) {
 		"The local directory where cluster-gateway serving certs are written. Defaults to a temporary directory.")
 	set.DurationVar(&ClusterGatewayTLSResyncPeriod, "cluster-gateway-tls-resync-period", ClusterGatewayTLSResyncPeriod,
 		"The interval between serving cert renewal and APIService caBundle repair cycles.")
+	set.StringVar(&ClusterGatewayDeployment, "cluster-gateway-deployment", ClusterGatewayDeployment,
+		"The [namespace/]name of the gateway's own Deployment. When set, an APIService that is still in insecure "+
+			"TLS mode (an upgrade from a release without --cluster-gateway-tls-secret) is switched to verified TLS "+
+			"only after this Deployment has finished its rollout, so no request reaches a pod that still serves an "+
+			"older, untrusted certificate. Needs get on that Deployment. Unset: switch at once, as before.")
 }

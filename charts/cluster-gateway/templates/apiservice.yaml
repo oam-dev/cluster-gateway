@@ -18,9 +18,18 @@ spec:
     port: 9443
   versionPriority: 10
   {{- if and .Values.tls .Values.tls.autoGenerateCert }}
+  {{- $live := lookup "apiregistration.k8s.io/v1" "APIService" "" "v1alpha1.cluster.core.oam.dev" }}
+  {{- if dig "spec" "insecureSkipTLSVerify" false $live }}
+  # An upgrade from insecure TLS mode: pods of the previous release still serve a throwaway
+  # self-signed certificate. Kept as it is; the gateway writes the caBundle and switches to
+  # verified TLS once its own rollout is complete. A render without lookup (helm template,
+  # Argo CD) cannot see this and renders false: see the README upgrade notes.
+  insecureSkipTLSVerify: true
+  {{- else }}
   # The gateway sets caBundle at startup and its background loop retries if that fails.
   # It is never rendered, so no Helm upgrade or GitOps sync touches it.
   insecureSkipTLSVerify: false
+  {{- end }}
   {{- else }}
   # null removes a caBundle the gateway set while the mode was on; the API server
   # rejects insecureSkipTLSVerify together with a caBundle.

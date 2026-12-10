@@ -195,6 +195,7 @@ the Secret vela-core wrote keeps its CA and changes nothing on upgrade.
 | `--cluster-gateway-apiservice` | `v1alpha1.cluster.core.oam.dev` | the APIService whose `caBundle` is set |
 | `--cluster-gateway-cert-dir` | `$TMPDIR/cluster-gateway-certs` | where `tls.crt` and `tls.key` are written |
 | `--cluster-gateway-tls-resync-period` | `1m` | how often the certificate and the `caBundle` are checked |
+| `--cluster-gateway-deployment` | (unset: switch at once) | `[namespace/]name` of the gateway's own Deployment; an APIService still in insecure TLS mode is switched to verified TLS only after this Deployment's rollout is complete. The chart sets it. |
 
 The last four are refused unless `--cluster-gateway-tls-secret` is set, and
 `--tls-cert-file` or `--tls-private-key-file` cannot be combined with it.
@@ -229,20 +230,51 @@ readiness probe on `/readyz`, so a new pod is not Ready before its certificate
 is in place. An upgrade with `--reuse-values` from values without a `tls` block
 leaves the mode off.
 
-The first upgrade from a chart without this mode switches the APIService to
-verified TLS when Helm patches it, in the same pass as the Deployment and so
-before any new pod has started. From then until the first new pod is Ready
-and the old pods, which serve their in-memory self-signed certificate, have
-left the Service's endpoints, requests fail verification: seconds to tens of
-seconds, depending on how long the new image takes to pull and start.
+**The first upgrade from a chart without this mode.** The pods of the previous
+release serve an in-memory self-signed certificate that no `caBundle` can
+include, so the APIService has to stay in insecure TLS mode until none of them
+is left behind the Service. The chart looks up the live APIService: when it is
+still `insecureSkipTLSVerify: true`, the upgrade renders it unchanged. The
+gateway, started with `--cluster-gateway-deployment`, writes the `caBundle` and
+switches to verified TLS in one update, and only once its own Deployment has
+finished the rollout (the new generation observed, every replica updated and
+available, no pod of the previous ReplicaSet left). Until then it logs
+`Keeping the APIService in insecure TLS mode until the gateway rollout is
+complete` with the reason, once per change. A rollout that never completes
+keeps the old mode. The switch happens within a minute of the rollout's end
+(`--cluster-gateway-tls-resync-period`). The gateway needs `get` on its own
+Deployment, which the chart grants by name. A fresh install, or an upgrade of
+a release whose APIService already verifies TLS, switches at once, as before:
+no old pod serves an untrusted certificate there.
+
+A render without `lookup` (`helm template`, Argo CD) cannot see the live
+APIService and renders `insecureSkipTLSVerify: false`, so the sync switches
+to verified TLS before any new pod runs: every `cluster.core.oam.dev` request
+fails until a new pod has set the `caBundle`, and requests that reach an old
+pod fail until the rollout has removed them. To avoid that with Argo CD, keep
+the field out of the sync for this upgrade, so the gateway can switch it after
+its rollout:
+
+```yaml
+ignoreDifferences:
+  - group: apiregistration.k8s.io
+    kind: APIService
+    name: v1alpha1.cluster.core.oam.dev
+    jsonPointers: [/spec/insecureSkipTLSVerify]
+syncPolicy:
+  syncOptions: [RespectIgnoreDifferences=true]
+```
+
+Remove it once the APIService verifies TLS. Flux's helm-controller runs Helm,
+so it sees the live APIService and needs nothing.
 
 To switch from cert-manager to this mode, delete the cert-manager
 `Certificate` and its Secret first: a cert-manager Secret has no `ca` key, so
 the gateway would replace its content with a new CA, which cert-manager would
 then overwrite.
 
-The chart renders the APIService with `insecureSkipTLSVerify: false` and never
-renders its `caBundle`: the gateway sets it at startup, and its background loop
+Apart from that upgrade, the chart renders the APIService with
+`insecureSkipTLSVerify: false` and never renders its `caBundle`: the gateway sets it at startup, and its background loop
 retries if that fails. Because the field
 is in no manifest, neither `helm upgrade` nor a GitOps sync changes it, and no
 `ignoreDifferences` is needed for the APIService. On a fresh install the

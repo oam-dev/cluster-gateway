@@ -79,6 +79,15 @@ func Prepare(ctx context.Context, o *genericoptions.RecommendedOptions) error {
 		svc = &Service{Namespace: svcNamespace, Name: svcName}
 	}
 
+	SetRolloutDeployment(nil)
+	if len(config.ClusterGatewayDeployment) > 0 {
+		ns, name, err := config.ParseNamespacedName(config.ClusterGatewayDeployment, secretNamespace)
+		if err != nil {
+			return err
+		}
+		SetRolloutDeployment(&types.NamespacedName{Namespace: ns, Name: name})
+	}
+
 	certDir := config.ClusterGatewayCertDir
 	if len(certDir) == 0 {
 		certDir = filepath.Join(os.TempDir(), "cluster-gateway-certs")
@@ -291,6 +300,12 @@ func ensureAPIServiceCABundle(ctx context.Context, c client.Client, apiServiceNa
 			return nil
 		}
 		if bytes.Equal(apiService.Spec.CABundle, ca) && !apiService.Spec.InsecureSkipTLSVerify {
+			return nil
+		}
+		// Still in insecure TLS mode, so an upgrade from a release that served a throwaway self-signed
+		// certificate: switch only when no such pod is left behind the Service. The caBundle and the switch
+		// go in one update, so the API server never verifies without the CA the new pods chain to.
+		if apiService.Spec.InsecureSkipTLSVerify && !readyToVerify(ctx, c, apiServiceName) {
 			return nil
 		}
 		apiService.Spec.CABundle = ca
