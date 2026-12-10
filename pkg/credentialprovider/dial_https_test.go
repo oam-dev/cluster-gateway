@@ -35,7 +35,7 @@ var _ = Describe("DialContext in an HTTPS client", func() {
 		lookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
 			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
 		}
-		dialDenied = func(netip.Addr) bool { return false }
+		dialDenied = func(netip.Addr) string { return "" }
 		DeferCleanup(func() { lookupIPAddr, dialDenied = originalLookup, originalDenied })
 	})
 

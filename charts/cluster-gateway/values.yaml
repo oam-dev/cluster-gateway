@@ -13,6 +13,8 @@ secretNamespace: open-cluster-management-credentials
 # Create secretNamespace. Set false only for a namespace that something else manages, such as
 # vela-system; on an existing release that makes Helm delete the Namespace it created before
 createSecretNamespace: true
+# --spoke-dial-policy: none, metadata or private. Empty leaves the flag out, so the gateway default (none) applies.
+spokeDialPolicy: ""
 
 ocmIntegration:
   enabled: false

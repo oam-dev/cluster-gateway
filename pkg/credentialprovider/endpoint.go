@@ -9,9 +9,10 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
+
+	"github.com/oam-dev/cluster-gateway/pkg/util/dialpolicy"
 )
 
 // dialAttemptTimeout bounds one address attempt of DialContext when the caller's deadline leaves more.
@@ -20,27 +21,21 @@ const dialAttemptTimeout = 10 * time.Second
 // Seams for specs: the DNS lookup, the deny check and the connect to one address that DialContext applies.
 var (
 	lookupIPAddr = net.DefaultResolver.LookupIPAddr
-	dialDenied   = isDenied
+	dialDenied   = func(a netip.Addr) string { return dialpolicy.Refuses(dialPolicy, a) }
 	dialAddr     = (&net.Dialer{}).DialContext
 )
 
-// deniedPrefixes are refused besides loopback, link-local, unspecified and multicast: "this network", and the
-// metadata addresses outside link-local (AWS's IPv6 service range, Alibaba Cloud).
-var deniedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("fd00:ec2::/32"),
-	netip.MustParsePrefix("100.100.100.200/32"),
-}
+// dialPolicy is the policy DialContext applies: at least dialpolicy.Metadata, raised by --spoke-dial-policy.
+var dialPolicy = dialpolicy.Metadata
 
-// isDenied reports whether an address is loopback, link-local unicast, unspecified, multicast or in
-// deniedPrefixes, including the IPv4-mapped and zoned forms. Private ranges are allowed: EKS private endpoints live there.
-func isDenied(a netip.Addr) bool {
-	a = a.Unmap().WithZone("")
-	if a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() || a.IsMulticast() {
-		return true
-	}
-	return slices.ContainsFunc(deniedPrefixes, func(p netip.Prefix) bool { return p.Contains(a) })
-}
+// SetDialPolicy sets the policy DialContext applies, raised to at least dialpolicy.Metadata. The server binary
+// calls it once at startup, before it serves.
+func SetDialPolicy(p dialpolicy.Policy) { dialPolicy = dialpolicy.AtLeastMetadata(p) }
+
+// isDenied reports whether an address is loopback, link-local unicast, unspecified, multicast, "this network"
+// or a cloud metadata address outside link-local, including the IPv4-mapped and zoned forms. Private ranges are
+// allowed here: EKS private endpoints live there.
+func isDenied(a netip.Addr) bool { return dialpolicy.MetadataRange(a) != "" }
 
 // numericLabel matches a last label that some resolvers read as part of an IPv4 address (127.1, 2130706433, 0x7f.1).
 var numericLabel = regexp.MustCompile(`(?i)^([0-9]+|0x[0-9a-f]*)$`)
@@ -95,8 +90,12 @@ func DialContext(ctx context.Context, network, address string) (net.Conn, error)
 		return nil, fmt.Errorf("host %s resolves to no address", host)
 	}
 	for _, ia := range addrs {
-		if a, ok := netip.AddrFromSlice(ia.IP); !ok || dialDenied(a) {
-			return nil, fmt.Errorf("host %s resolves to denied address %s (loopback, link-local, unspecified, multicast or cloud metadata)", host, ia.String())
+		a, ok := netip.AddrFromSlice(ia.IP)
+		if !ok {
+			return nil, fmt.Errorf("host %s resolves to an invalid address %s", host, ia.String())
+		}
+		if r := dialDenied(a); r != "" {
+			return nil, &dialpolicy.DeniedError{Host: host, Address: ia.String(), Policy: dialPolicy, Range: r}
 		}
 	}
 	for i, ia := range addrs {

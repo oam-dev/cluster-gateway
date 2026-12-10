@@ -40,6 +40,9 @@ spec:
           args:
             - --secure-port=9443
             - --secret-namespace={{ .Values.secretNamespace }}
+            {{- with .Values.spokeDialPolicy }}
+            - --spoke-dial-policy={{ . }}
+            {{- end }}
             {{ if .Values.ocmIntegration.enabled }}
             - --ocm-integration=true
             {{ if .Values.ocmIntegration.clusterProxy.enabled }}

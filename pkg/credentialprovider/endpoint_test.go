@@ -18,6 +18,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	"github.com/oam-dev/cluster-gateway/pkg/util/dialpolicy"
 )
 
 func selfSignedCA() []byte {
@@ -165,6 +167,39 @@ var _ = Describe("DialContext", func() {
 		Expect(err).To(MatchError(And(ContainSubstring("spoke.example.com"), ContainSubstring("169.254.169.254"))))
 	})
 
+	It("allows a private address by default and refuses it with --spoke-dial-policy=private", func() {
+		DeferCleanup(SetDialPolicy, dialPolicy)
+		resolved = []net.IPAddr{{IP: net.ParseIP("10.0.0.5")}}
+		originalDial := dialAddr
+		dialAddr = func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			DeferCleanup(server.Close)
+			return client, nil
+		}
+		DeferCleanup(func() { dialAddr = originalDial })
+
+		SetDialPolicy(dialpolicy.None)
+		conn, err := DialContext(context.Background(), "tcp", "spoke.example.com:443")
+		Expect(err).NotTo(HaveOccurred(), "none must still mean metadata only for Provider clusters")
+		Expect(conn.Close()).To(Succeed())
+
+		SetDialPolicy(dialpolicy.Private)
+		_, err = DialContext(context.Background(), "tcp", "spoke.example.com:443")
+		denied := dialpolicy.AsDenied(err)
+		Expect(denied).NotTo(BeNil(), "err = %v", err)
+		Expect(denied.Range).To(Equal("private 10.0.0.0/8"))
+	})
+
+	It("still refuses metadata addresses with --spoke-dial-policy=none", func() {
+		DeferCleanup(SetDialPolicy, dialPolicy)
+		SetDialPolicy(dialpolicy.None)
+		resolved = []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}}
+
+		_, err := DialContext(context.Background(), "tcp", "spoke.example.com:443")
+
+		Expect(dialpolicy.AsDenied(err)).NotTo(BeNil(), "err = %v", err)
+	})
+
 	It("refuses a name that resolves to no address and makes no connection", func() {
 		resolved = nil
 
@@ -180,7 +215,7 @@ var _ = Describe("DialContext", func() {
 
 			_, err := DialContext(context.Background(), "tcp", net.JoinHostPort("spoke.example.com", port()))
 
-			Expect(err).To(MatchError(ContainSubstring("denied address " + want)))
+			Expect(err).To(MatchError(ContainSubstring("address " + want + " of host spoke.example.com is refused")))
 			Consistently(accepted, 200*time.Millisecond).ShouldNot(Receive())
 		},
 		Entry("a 16-byte IPv4-mapped metadata address", net.IPAddr{IP: net.ParseIP("::ffff:169.254.169.254").To16()}, "169.254.169.254"),
@@ -191,7 +226,7 @@ var _ = Describe("DialContext", func() {
 
 	It("gives each address its own share of the deadline, so a blackholed first address does not use all of it", func() {
 		original := dialDenied
-		dialDenied = func(netip.Addr) bool { return false }
+		dialDenied = func(netip.Addr) string { return "" }
 		DeferCleanup(func() { dialDenied = original })
 		resolved = []net.IPAddr{{IP: net.ParseIP("10.255.255.1")}, {IP: net.ParseIP("127.0.0.1")}}
 		originalDial := dialAddr
@@ -228,7 +263,7 @@ var _ = Describe("DialContext", func() {
 
 	It("connects to the resolved address when it is allowed", func() {
 		original := dialDenied
-		dialDenied = func(netip.Addr) bool { return false }
+		dialDenied = func(netip.Addr) string { return "" }
 		DeferCleanup(func() { dialDenied = original })
 		resolved = []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}
 

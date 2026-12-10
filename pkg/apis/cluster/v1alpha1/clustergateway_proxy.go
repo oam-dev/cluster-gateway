@@ -24,6 +24,7 @@ import (
 	gopath "path"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/apiserver/pkg/server"
@@ -48,6 +49,7 @@ import (
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/transport"
 
+	"github.com/oam-dev/cluster-gateway/pkg/util/dialpolicy"
 	"github.com/oam-dev/cluster-gateway/pkg/util/loopback"
 )
 
@@ -287,7 +289,11 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 	if provider {
 		rt, err = transport.HTTPWrappersForConfig(transportCfg, providerTransport(time.Now(), cluster.Name, transportCfg, tlsConfig))
 	} else {
-		rt, err = restclient.TransportFor(cfg)
+		if SpokeDialHolder != nil && cluster.Spec.Access.Endpoint.Type == ClusterEndpointTypeConst {
+			// TransportConfig makes a new holder each call, which would defeat the transport cache.
+			transportCfg.DialHolder = SpokeDialHolder
+		}
+		rt, err = transport.New(transportCfg)
 	}
 	if err != nil {
 		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating cluster proxy client %s", cluster.Name))
@@ -317,9 +323,21 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 	if provider {
 		upgradeTLS = recordingTLS(tlsConfig, urlAddr.Hostname(), &upgradeRejected)
 	}
+	// The upgrade path reports a dial error to the responder as text only: keep a refusal of the dial policy.
+	var upgradeDenied atomic.Pointer[dialpolicy.DeniedError]
+	upgradeDial := cfg.Dial
+	if upgradeDial != nil {
+		upgradeDial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := cfg.Dial(ctx, network, address)
+			if denied := dialpolicy.AsDenied(err); denied != nil {
+				upgradeDenied.Store(denied)
+			}
+			return conn, err
+		}
+	}
 	upgrading := utilnet.SetOldTransportDefaults(&http.Transport{
 		TLSClientConfig: upgradeTLS,
-		DialContext:     cfg.Dial,
+		DialContext:     upgradeDial,
 		Proxy:           cfg.Proxy,
 	})
 	proxy.UpgradeTransport = apiproxy.NewUpgradeRequestRoundTripper(
@@ -331,6 +349,14 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 	proxy.Transport = rt
 	proxy.FlushInterval = defaultFlushInterval
 	proxy.Responder = ErrorResponderFunc(func(w http.ResponseWriter, req *http.Request, err error) {
+		denied := dialpolicy.AsDenied(err)
+		if denied == nil {
+			denied = upgradeDenied.Load()
+		}
+		if denied != nil {
+			p.responder.Error(denied.Status(cluster.Name))
+			return
+		}
 		if provider && (upgradeRejected != nil || certificateFailure(err)) {
 			err = certificateRejected(req.Context(), cluster, err)
 		}

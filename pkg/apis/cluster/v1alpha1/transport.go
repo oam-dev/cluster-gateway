@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 	k8snet "k8s.io/apimachinery/pkg/util/net"
 	restclient "k8s.io/client-go/rest"
+	"k8s.io/client-go/transport"
 	konnectivity "sigs.k8s.io/apiserver-network-proxy/konnectivity-client/pkg/client"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/util"
 
@@ -44,6 +45,11 @@ var DialerGetter = func(ctx context.Context) (k8snet.DialFunc, error) {
 	}
 	return dialerTunnel.DialContext, nil
 }
+
+// SpokeDialHolder dials the spoke of a cluster with a Const endpoint under --spoke-dial-policy. The server binary
+// sets it before it serves; nil (policy none) leaves client-go's dialer. One holder for all clusters keeps the
+// client-go transport cache key stable, so connections are reused.
+var SpokeDialHolder *transport.DialHolder
 
 func NewConfigFromCluster(ctx context.Context, c *ClusterGateway) (*restclient.Config, error) {
 	cfg := &restclient.Config{
@@ -82,6 +88,11 @@ func NewConfigFromCluster(ctx context.Context, c *ClusterGateway) (*restclient.C
 				return nil, _err
 			}
 			cfg.Proxy = http.ProxyURL(_url)
+		}
+		// The checked dialer of --spoke-dial-policy, also for the proxy-url hop and for upgrades.
+		// A Provider cluster replaces it with its own dialer below.
+		if SpokeDialHolder != nil {
+			cfg.Dial = SpokeDialHolder.Dial
 		}
 	case ClusterEndpointTypeClusterProxy:
 		cfg.Host = c.Name // the same as the cluster name

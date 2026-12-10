@@ -137,6 +137,7 @@ the installation guide [here](https://open-cluster-management.io/scenarios/pushi
 |---|---|---|
 | `secretNamespace` | `open-cluster-management-credentials` | the namespace the gateway reads cluster Secrets from |
 | `createSecretNamespace` | `true` | create `secretNamespace`; set it to false when something else manages the namespace, as KubeVela does for `vela-system` |
+| `spokeDialPolicy` | `""` | `--spoke-dial-policy` (`none`, `metadata` or `private`); empty leaves the flag out, so the gateway default `none` applies. See [Spoke dial policy](#spoke-dial-policy) |
 | `commonLabels` | `{}` | labels added to every object the chart renders and to the Deployment's pod template; they are not added to any selector, and an `app` key is ignored on the Deployment and its pods, which keep `app: gateway` |
 
 **Turning off `createSecretNamespace` on an existing release.** The defaults
@@ -262,6 +263,46 @@ ignoreDifferences:
     namespace: open-cluster-management-credentials
     jsonPointers: [/data]
 ```
+
+### Spoke dial policy
+
+A cluster Secret names the address the gateway connects to. Whoever can write
+cluster Secrets, or whoever controls the DNS of the endpoint's host name, can
+otherwise point the gateway at the hub itself: its loopback, the cloud metadata
+service, or other hosts in the hub's network. `--spoke-dial-policy` refuses
+such connections. The gateway checks the IP address it is about to connect to,
+after DNS resolution, each time it opens a connection, so a name that resolved
+to an allowed address when the cluster was registered and resolves to a refused
+one later (DNS rebinding) is still refused. It resolves a name once per
+connection and connects only to the addresses it checked; when any address of a
+name is refused, the connection is refused.
+
+| Value | Refuses |
+|---|---|
+| `none` (default) | nothing, for clusters with a `Const` endpoint. Existing installs see no change. |
+| `metadata` | loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, which holds `169.254.169.254`, and `fe80::/10`), unspecified, multicast, `0.0.0.0/8`, and the cloud metadata addresses `fd00:ec2::/32` (AWS IPv6) and `100.100.100.200` (Alibaba Cloud), also in IPv4-mapped form |
+| `private` | everything `metadata` refuses, plus `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (CGNAT) and `fc00::/7` (IPv6 unique local) |
+
+The check covers every request the proxy subresource sends to a cluster with a
+`Const` endpoint, whatever its credential type, including upgrade requests
+(exec, attach, port-forward over SPDY or WebSocket). With a `proxy-url` in the
+cluster Secret, or a proxy from `HTTPS_PROXY`, the gateway connects to the proxy,
+so the proxy's address is checked; the proxy resolves the spoke's name itself,
+and the gateway cannot check that address. `Provider` clusters always refuse
+what `metadata` refuses, never use a proxy, and also refuse the private ranges
+with `private`. Clusters with a `ClusterProxy` endpoint connect through the OCM
+cluster proxy and are not checked.
+
+A refused request fails with `403 Forbidden` and an API Status whose cause type
+is `DialDenied`, for example:
+
+```text
+DialDenied: cluster spoke-a: address 10.0.0.7 of host spoke.example.com is refused by --spoke-dial-policy=private (private 10.0.0.0/8)
+```
+
+Use `metadata` on every hub where spokes have public or in-VPC endpoints, and
+`private` when every spoke, and every proxy in front of one, has a public
+address.
 
 ### Identity Passing
 

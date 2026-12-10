@@ -36,6 +36,7 @@ import (
 	genericfilters "k8s.io/apiserver/pkg/server/filters"
 	genericoptions "k8s.io/apiserver/pkg/server/options"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/transport"
 	basecompatibility "k8s.io/component-base/compatibility"
 	baseversion "k8s.io/component-base/version"
 	"k8s.io/klog/v2"
@@ -46,6 +47,7 @@ import (
 	"github.com/oam-dev/cluster-gateway/pkg/metrics"
 	"github.com/oam-dev/cluster-gateway/pkg/options"
 	"github.com/oam-dev/cluster-gateway/pkg/providerwiring"
+	"github.com/oam-dev/cluster-gateway/pkg/util/dialpolicy"
 	"github.com/oam-dev/cluster-gateway/pkg/util/loopback"
 	"github.com/oam-dev/cluster-gateway/pkg/util/scheme"
 	"github.com/oam-dev/cluster-gateway/pkg/util/servingcert"
@@ -144,6 +146,7 @@ func newCommand() *cobra.Command {
 	config.AddUserAgentFlags(flags)
 	config.AddClusterGatewayProxyConfig(flags)
 	config.AddProviderFlags(flags)
+	config.AddSpokeDialPolicyFlags(flags)
 	flags.BoolVarP(&options.OCMIntegration, "ocm-integration", "", false,
 		"Enabling OCM integration, reading cluster CA and api endpoint from managed "+
 			"cluster.")
@@ -176,6 +179,10 @@ func runServer(ctx context.Context, o *genericoptions.RecommendedOptions) error 
 		return err
 	}
 	if err := config.ValidateServingCert(); err != nil {
+		return err
+	}
+	dialPolicy, err := config.ValidateSpokeDialPolicy()
+	if err != nil {
 		return err
 	}
 	if err := clusterv1alpha1.LoadGlobalClusterGatewayProxyConfig(); err != nil {
@@ -256,6 +263,11 @@ func runServer(ctx context.Context, o *genericoptions.RecommendedOptions) error 
 	loopback.SetAuthorizer(genericServer.Authorizer)
 
 	clusterv1alpha1.ProviderDial = credentialprovider.DialContext
+	credentialprovider.SetDialPolicy(dialPolicy)
+	if dialPolicy != dialpolicy.None {
+		clusterv1alpha1.SpokeDialHolder = &transport.DialHolder{Dial: dialpolicy.Dialer{Policy: dialPolicy}.DialContext}
+		klog.InfoS("Spoke dial policy is on", "policy", dialPolicy)
+	}
 	if err := genericServer.AddPostStartHook("init-master-loopback-client", func(ctx genericapiserver.PostStartHookContext) error {
 		if err := singleton.InitLoopbackClient(ctx); err != nil {
 			return err
