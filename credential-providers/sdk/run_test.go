@@ -281,6 +281,24 @@ func registeredCA(client *fake.Clientset) func() []byte {
 	return func() []byte { return registrationData(client)()[registration.KeyCA] }
 }
 
+// waitRegistration waits for the leader to write the registration Secret and returns its data. SERVING does not
+// wait for the registration, so a read right after SERVING can find no Secret yet.
+func waitRegistration(client *fake.Clientset) map[string][]byte {
+	GinkgoHelper()
+	var data map[string][]byte
+	Eventually(func() map[string][]byte {
+		data = registrationData(client)()
+		return data
+	}).ShouldNot(BeNil(), "the leader writes the registration Secret")
+	return data
+}
+
+// waitRegisteredCA waits for the registration Secret and returns the CA it publishes.
+func waitRegisteredCA(client *fake.Clientset) []byte {
+	GinkgoHelper()
+	return waitRegistration(client)[registration.KeyCA]
+}
+
 func newTestCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
 	GinkgoHelper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -361,7 +379,7 @@ var _ = Describe("Run", func() {
 		DeferCleanup(func() { failUpdates.Store(false) }) // runs first (LIFO): the Lease release can succeed
 		health := healthOf(dial(in.healthLis, insecure.NewCredentials()))
 		Eventually(health).Should(HaveEach(serving))
-		conn := dial(in.lis, tlsCreds(registeredCA(client)()))
+		conn := dial(in.lis, tlsCreds(waitRegisteredCA(client)))
 
 		failUpdates.Store(true)
 		Consistently(health, o.RenewDeadline+3*o.RetryPeriod+300*time.Millisecond).Should(HaveEach(serving))
@@ -383,6 +401,8 @@ var _ = Describe("Run", func() {
 			var logs syncBuffer
 			o := runOptions(client, "a")
 			o.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			// The hung Check outlives the spec, so it must not read the variable the next BeforeEach sets.
+			release := release
 			in := startRun(&runProvider{check: func(context.Context) error {
 				<-release // ignores ctx on purpose
 				return nil
@@ -392,13 +412,14 @@ var _ = Describe("Run", func() {
 			Eventually(logs.String).WithTimeout(o.HealthCheckInterval + time.Second).Should(ContainSubstring("health check timed out"))
 			Expect(healthOf(dial(in.healthLis, insecure.NewCredentials()))()).To(HaveEach(notServing))
 			// A pod answers whatever its health check says.
-			cred, err := getCredential(dial(in.lis, tlsCreds(registeredCA(client)())))
+			cred, err := getCredential(dial(in.lis, tlsCreds(waitRegisteredCA(client))))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cred.GetToken()).To(Equal(testToken))
 		})
 
 		It("recovers to SERVING when a Check after the hung one passes", func() {
 			var calls atomic.Int32
+			release := release // see above: the Check outlives the spec
 			in := startRun(&runProvider{check: func(context.Context) error {
 				if calls.Add(1) == 1 {
 					<-release
@@ -424,7 +445,7 @@ var _ = Describe("Run", func() {
 		in := startRun(&runProvider{}, runOptions(client, "a"))
 		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
 
-		data := registrationData(client)()
+		data := waitRegistration(client)
 		Expect(data).To(HaveKeyWithValue(registration.KeyCapabilities, []byte("credential")))
 		Expect(data).To(HaveKeyWithValue(registration.KeyEndpoint, []byte(runHost+":8443")))
 		Expect(data).To(HaveKeyWithValue(registration.KeyProtocolVersions, []byte(ProtocolVersion)))
@@ -441,14 +462,14 @@ var _ = Describe("Run", func() {
 		p := &countingSchemaProvider{}
 		in := startRun(p, runOptions(client, "a"))
 		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
-		Expect(registrationData(client)()).To(HaveKeyWithValue(registration.KeySchema, []byte(testSchema)))
+		Expect(waitRegistration(client)).To(HaveKeyWithValue(registration.KeySchema, []byte(testSchema)))
 		Expect(p.calls.Load()).To(BeEquivalentTo(1))
 	})
 
 	It("registers the describe capability for a Describer", func() {
 		in := startRun(&describingRunProvider{}, runOptions(client, "a"))
 		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
-		Expect(registrationData(client)()).To(HaveKeyWithValue(registration.KeyCapabilities, []byte("credential,describe")))
+		Expect(waitRegistration(client)).To(HaveKeyWithValue(registration.KeyCapabilities, []byte("credential,describe")))
 	})
 
 	It("registers before the health check passes, and reports SERVING once it does", func() {
@@ -489,7 +510,7 @@ var _ = Describe("Run", func() {
 		in := startRun(p, runOptions(client, "a"))
 		plain := healthOf(dial(in.healthLis, insecure.NewCredentials()))
 		Eventually(plain).Should(HaveEach(serving))
-		conn := dial(in.lis, tlsCreds(registeredCA(client)()))
+		conn := dial(in.lis, tlsCreds(waitRegisteredCA(client)))
 		secure := healthOf(conn)
 
 		failing.Store(true)
@@ -527,7 +548,7 @@ var _ = Describe("Run", func() {
 	It("serves on standby with the certificate the leader keeps", func() {
 		a := startRun(&runProvider{}, runOptions(client, "a"))
 		Eventually(healthOf(dial(a.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
-		ca := registeredCA(client)()
+		ca := waitRegisteredCA(client)
 		Expect(ca).To(Equal(certSecret(client)()["ca.crt"]))
 
 		b := startRun(&runProvider{}, runOptions(client, "b"))
@@ -544,7 +565,7 @@ var _ = Describe("Run", func() {
 		Eventually(healthOf(dial(a.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
 		b := startRun(&runProvider{}, runOptions(client, "b"))
 		Eventually(healthOf(dial(b.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
-		ca, reg := registeredCA(client)(), registrationData(client)()
+		ca, reg := waitRegisteredCA(client), waitRegistration(client)
 
 		a.stop()
 		Eventually(func() string {
@@ -574,7 +595,7 @@ var _ = Describe("Run", func() {
 				dials.Add(1)
 				return in.lis.DialContext(ctx)
 			}),
-			grpc.WithTransportCredentials(tlsCreds(registeredCA(client)())))
+			grpc.WithTransportCredentials(tlsCreds(waitRegisteredCA(client))))
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(conn.Close)
 
@@ -595,7 +616,7 @@ var _ = Describe("Run", func() {
 		in := startRun(&runProvider{}, o)
 		health := healthOf(dial(in.healthLis, insecure.NewCredentials()))
 		Eventually(health).Should(HaveEach(serving))
-		conn := dial(in.lis, tlsCreds(registeredCA(client)()))
+		conn := dial(in.lis, tlsCreds(waitRegisteredCA(client)))
 		_, err := getCredential(conn)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -611,7 +632,7 @@ var _ = Describe("Run", func() {
 		o.CertLifetime, o.CALifetime = 3*time.Second, 4*time.Second // stage 200ms
 		in := startRun(&runProvider{}, o)
 		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))
-		first := registeredCA(client)()
+		first := waitRegisteredCA(client)
 
 		// A new connection for every call, trusting the bundle registered at that moment, as
 		// cluster-gateway does after the registration changes.
@@ -620,7 +641,7 @@ var _ = Describe("Run", func() {
 		for time.Now().Before(deadline) {
 			conn, err := grpc.NewClient("passthrough:///bufnet",
 				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return in.lis.DialContext(ctx) }),
-				grpc.WithTransportCredentials(tlsCreds(registeredCA(client)())))
+				grpc.WithTransportCredentials(tlsCreds(waitRegisteredCA(client))))
 			Expect(err).NotTo(HaveOccurred())
 			_, err = getCredential(conn)
 			Expect(err).NotTo(HaveOccurred())

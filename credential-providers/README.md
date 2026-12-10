@@ -196,7 +196,7 @@ Run the provider in the namespace where cluster-gateway reads cluster Secrets. T
 
 Set `DEPLOYMENT_NAME` and `POD_NAME` in the container, for example with the downward API for `POD_NAME`.
 
-The caller must present a service account token whose audience is `cluster-gateway.cluster.core.oam.dev/credential-provider/<name>`. The provider checks it with a TokenReview for that audience and admits only `--allowed-caller`. Any other caller gets `Unauthenticated` with one of these messages, which never name the allowed caller or the expected audience:
+The caller must present a service account token whose audience is `cluster-gateway.cluster.core.oam.dev/credential-provider/<name>`. The provider checks it with a TokenReview for that audience and admits only `--allowed-caller`. A call without exactly one `authorization: Bearer <token>` header gets `Unauthenticated` (`expected exactly one authorization header` or `expected a bearer token`), and a TokenReview that fails gets `Unavailable` (`token review failed: <API reason>`). A token the TokenReview rejects or that belongs to another caller gets `Unauthenticated` with one of these messages, which never name the allowed caller or the expected audience:
 
 | Message | Cause |
 | --- | --- |
@@ -204,7 +204,7 @@ The caller must present a service account token whose audience is `cluster-gatew
 | `caller not allowed: not the allowed caller` | The token belongs to another username. |
 | `caller not allowed: token audience not accepted` | The token is not for the provider's audience. |
 
-The provider's log has the details: a `refused a credential provider caller` line with the cause, the reviewed username, and the allowed caller or the audiences. Look there when a wrong `--allowed-caller` or audience refuses cluster-gateway.
+The provider's log has the details: a `refused a credential provider caller` line with the cause, and for the last two causes also the reviewed username, with the allowed caller or with the token's audiences and the expected one. Look there when a wrong `--allowed-caller` or audience refuses cluster-gateway.
 
 On shutdown a pod reports `NOT_SERVING` at once, keeps answering for `ShutdownDelay` while the Service drops it, then stops the gRPC servers within 5 seconds. Stopping sends GOAWAY, so cluster-gateway connects again through the Service and reaches another pod. `Run` can take up to the renew deadline more to return, because the leader hands the Lease back. Set `terminationGracePeriodSeconds` above the sum. The Kubernetes default of 30 seconds covers the default 10-second renew deadline.
 

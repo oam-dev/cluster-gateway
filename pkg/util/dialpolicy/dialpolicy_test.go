@@ -78,12 +78,21 @@ var _ = Describe("Refuses", func() {
 var _ = Describe("DeniedError", func() {
 	denied := &DeniedError{Host: "spoke.example.com", Address: "10.0.0.7", Policy: Private, Range: "private 10.0.0.0/8"}
 
-	It("becomes a 403 API status with the stable cause DialDenied", func() {
+	It("becomes a 403 API status with the stable cause DialDenied that names neither the address nor the host", func() {
 		s := denied.Status("spoke-a").ErrStatus
 		Expect(s.Code).To(Equal(int32(http.StatusForbidden)))
 		Expect(s.Reason).To(Equal(metav1.StatusReasonForbidden))
-		Expect(s.Message).To(Equal("DialDenied: cluster spoke-a: address 10.0.0.7 of host spoke.example.com is refused by --spoke-dial-policy=private (private 10.0.0.0/8)"))
-		Expect(s.Details.Causes).To(ConsistOf(metav1.StatusCause{Type: CauseDialDenied, Message: denied.Error()}))
+		Expect(s.Message).To(Equal("DialDenied: cluster spoke-a: the gateway refuses the address of this cluster under --spoke-dial-policy=private; the gateway log names it"))
+		Expect(s.Details.Causes).To(ConsistOf(metav1.StatusCause{Type: CauseDialDenied,
+			Message: "the gateway refuses the address of this cluster under --spoke-dial-policy=private; the gateway log names it"}))
+		for _, secret := range []string{"10.0.0.7", "spoke.example.com", "10.0.0.0/8"} {
+			Expect(s.Message).NotTo(ContainSubstring(secret))
+			Expect(s.Details.Causes[0].Message).NotTo(ContainSubstring(secret))
+		}
+	})
+
+	It("keeps the details in Error, for the gateway log", func() {
+		Expect(denied.Error()).To(Equal("address 10.0.0.7 of host spoke.example.com is refused by --spoke-dial-policy=private (private 10.0.0.0/8)"))
 	})
 
 	It("is found through the wrapping of net.Dialer and net/http", func() {

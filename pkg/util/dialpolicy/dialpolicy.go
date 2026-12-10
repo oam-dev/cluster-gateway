@@ -121,16 +121,18 @@ func (e *DeniedError) Error() string {
 	return fmt.Sprintf("address %s of host %s is refused by --spoke-dial-policy=%s (%s)", e.Address, e.Host, e.Policy, e.Range)
 }
 
-// Status is the API status a proxied caller gets: 403 Forbidden with the cause type DialDenied.
+// Status is the API status a proxied caller gets: 403 Forbidden with the cause type DialDenied. It names the
+// cluster and the policy only: the resolved address, the host and the range stay in the gateway's log (Error),
+// so a caller does not learn how the hub resolves names or what its network looks like.
 func (e *DeniedError) Status(cluster string) *apierrors.StatusError {
-	msg := fmt.Sprintf("%s: cluster %s: %s", CauseDialDenied, cluster, e.Error())
+	detail := "the gateway refuses the address of this cluster under --spoke-dial-policy=" + string(e.Policy) + "; the gateway log names it"
 	return &apierrors.StatusError{ErrStatus: metav1.Status{
 		Status:  metav1.StatusFailure,
 		Code:    http.StatusForbidden,
 		Reason:  metav1.StatusReasonForbidden,
-		Message: msg,
+		Message: CauseDialDenied + ": cluster " + cluster + ": " + detail,
 		Details: &metav1.StatusDetails{
-			Causes: []metav1.StatusCause{{Type: CauseDialDenied, Message: e.Error()}},
+			Causes: []metav1.StatusCause{{Type: CauseDialDenied, Message: detail}},
 		},
 	}}
 }

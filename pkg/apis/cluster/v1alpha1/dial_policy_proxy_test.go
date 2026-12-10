@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"time"
 
@@ -187,7 +188,9 @@ var _ = Describe("Proxying to a Const cluster under --spoke-dial-policy", func()
 		Expect(a.code).To(Equal(http.StatusForbidden), "body %s", a.body)
 		Expect(a.status.Reason).To(Equal(metav1.StatusReasonForbidden))
 		Expect(a.reason()).To(Equal(dialpolicy.CauseDialDenied))
-		Expect(a.status.Message).To(ContainSubstring("DialDenied: cluster " + constCluster + ": address " + address))
+		Expect(a.status.Message).To(HavePrefix("DialDenied: cluster " + constCluster + ": the gateway refuses the address of this cluster under --spoke-dial-policy="))
+		host, _, _ := strings.Cut(address, " of host ")
+		Expect(a.status.Message).NotTo(ContainSubstring(host), "the caller does not learn the resolved address")
 	}
 
 	It("reaches the spoke through the environment proxy when the proxy's address is allowed", func() {

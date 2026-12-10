@@ -32,11 +32,6 @@ var dialPolicy = dialpolicy.Metadata
 // calls it once at startup, before it serves.
 func SetDialPolicy(p dialpolicy.Policy) { dialPolicy = dialpolicy.AtLeastMetadata(p) }
 
-// isDenied reports whether an address is loopback, link-local unicast, unspecified, multicast, "this network"
-// or a cloud metadata address outside link-local, including the IPv4-mapped and zoned forms. Private ranges are
-// allowed here: EKS private endpoints live there.
-func isDenied(a netip.Addr) bool { return dialpolicy.MetadataRange(a) != "" }
-
 // numericLabel matches a last label that some resolvers read as part of an IPv4 address (127.1, 2130706433, 0x7f.1).
 var numericLabel = regexp.MustCompile(`(?i)^([0-9]+|0x[0-9a-f]*)$`)
 
@@ -63,8 +58,9 @@ func CheckEndpoint(endpoint string, caPEM []byte) error {
 	}
 	a, err := netip.ParseAddr(host)
 	switch {
-	case err == nil && isDenied(a):
-		return fmt.Errorf("endpoint %s: address %s is denied (loopback, link-local, unspecified, multicast or cloud metadata)", shown, a)
+	case err == nil && dialpolicy.Refuses(dialPolicy, a) != "":
+		// The configured policy, as at dial time, so a literal address the dial would refuse fails here already.
+		return fmt.Errorf("endpoint %s: address %s is denied (%s, --spoke-dial-policy=%s)", shown, a, dialpolicy.Refuses(dialPolicy, a), dialPolicy)
 	case err != nil && numericLabel.MatchString(host[strings.LastIndex(host, ".")+1:]):
 		return fmt.Errorf("endpoint %s: numeric host is not a valid IP address", shown)
 	}

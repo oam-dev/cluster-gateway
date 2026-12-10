@@ -354,6 +354,8 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 			denied = upgradeDenied.Load()
 		}
 		if denied != nil {
+			klog.InfoS("Refused a spoke dial", "cluster", cluster.Name, "host", denied.Host, "address", denied.Address,
+				"policy", denied.Policy, "range", denied.Range)
 			p.responder.Error(denied.Status(cluster.Name))
 			return
 		}

@@ -297,8 +297,12 @@ A refused request fails with `403 Forbidden` and an API Status whose cause type
 is `DialDenied`, for example:
 
 ```text
-DialDenied: cluster spoke-a: address 10.0.0.7 of host spoke.example.com is refused by --spoke-dial-policy=private (private 10.0.0.0/8)
+DialDenied: cluster spoke-a: the gateway refuses the address of this cluster under --spoke-dial-policy=private; the gateway log names it
 ```
+
+The status leaves out the address, the host and the range, so a caller does not
+learn how the hub resolves names. The gateway logs them in a `Refused a spoke
+dial` line with `cluster`, `host`, `address`, `policy` and `range`.
 
 Use `metadata` on every hub where spokes have public or in-VPC endpoints, and
 `private` when every spoke, and every proxy in front of one, has a public

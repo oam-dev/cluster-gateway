@@ -44,7 +44,7 @@ func New(client kubernetes.Interface, audience, allowedCaller string) *Authentic
 }
 
 // WithLogger sets the logger that records why a caller was refused, with the reviewed username and audiences.
-// It returns a for chaining; a nil logger keeps slog.Default.
+// It returns the same *Authenticator, a, for chaining; a nil logger keeps slog.Default.
 func (a *Authenticator) WithLogger(l *slog.Logger) *Authenticator {
 	a.logger = l
 	return a

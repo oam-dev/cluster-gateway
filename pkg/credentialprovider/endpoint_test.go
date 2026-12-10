@@ -55,6 +55,13 @@ var _ = Describe("CheckEndpoint", func() {
 		Entry("the shared address space next to the Alibaba metadata address", "https://100.100.100.201"),
 	)
 
+	It("refuses a literal private address under --spoke-dial-policy=private, as the dial would", func() {
+		DeferCleanup(SetDialPolicy, dialPolicy)
+		Expect(CheckEndpoint("https://10.0.0.5", ca)).To(Succeed(), "private addresses are allowed by default")
+		SetDialPolicy(dialpolicy.Private)
+		Expect(CheckEndpoint("https://10.0.0.5", ca)).To(MatchError(ContainSubstring("address 10.0.0.5 is denied (private 10.0.0.0/8, --spoke-dial-policy=private)")))
+	})
+
 	DescribeTable("refuses",
 		func(endpoint string, caPEM []byte, want string) {
 			err := CheckEndpoint(endpoint, caPEM)

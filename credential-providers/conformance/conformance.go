@@ -412,10 +412,15 @@ var allowedActions = map[string][]string{
 	"leases":       {"get", "create", "update"},
 }
 
+// registrationSecret waits for the leader's registration Secret and returns it. SERVING does not wait for the
+// registration: the leader writes it right after it wins the Lease, so it can appear a moment later.
 func registrationSecret(client *k8sfake.Clientset) *corev1.Secret {
 	ginkgo.GinkgoHelper()
-	s, err := client.CoreV1().Secrets(namespace).Get(context.Background(), registration.SecretName(providerName), metav1.GetOptions{})
-	Expect(err).NotTo(HaveOccurred(), "the registration Secret must exist")
+	var s *corev1.Secret
+	Eventually(func() (err error) {
+		s, err = client.CoreV1().Secrets(namespace).Get(context.Background(), registration.SecretName(providerName), metav1.GetOptions{})
+		return err
+	}).WithTimeout(leaderWait).Should(Succeed(), "the registration Secret must exist")
 	return s
 }
 

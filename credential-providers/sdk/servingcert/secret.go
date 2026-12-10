@@ -116,18 +116,17 @@ func (s *fromSecret) Run(ctx context.Context, onChange func()) error {
 	return nil
 }
 
-// usableSet returns the pair when it is a valid certificate and key, the certificate is valid at now,
-// and a CA of the bundle that is valid at now signed it. Anything else would be served to clients that
-// trust only the bundle and refuse it.
+// maxClockSkew is how far a pod's clock may run behind the leader that issued the Secret: a certificate or CA that
+// becomes valid within it counts as valid now. An expired one never does.
+const maxClockSkew = 5 * time.Minute
+
+// usableSet returns the pair when it is a valid certificate and key for TLS servers, the certificate is valid
+// now (or becomes valid within maxClockSkew), and a CA of the bundle that is valid then signed it. Anything else
+// would be served to clients that trust only the bundle and refuse it.
 func usableSet(certPEM, keyPEM, bundle []byte, now time.Time) (*tls.Certificate, error) {
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, err
-	}
-	valid := validCerts(bundle, now)
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(valid) {
-		return nil, errors.New("ca.crt holds no CA that is valid now")
 	}
 	intermediates := x509.NewCertPool()
 	for _, c := range pair.Certificate[1:] {
@@ -135,10 +134,25 @@ func usableSet(certPEM, keyPEM, bundle []byte, now time.Time) (*tls.Certificate,
 			intermediates.AddCert(ic)
 		}
 	}
-	if _, err := pair.Leaf.Verify(x509.VerifyOptions{
-		Roots: roots, Intermediates: intermediates, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
-	}); err != nil {
-		return nil, err
+	// Checked at now and, for a pod whose clock runs behind the issuer, at now+maxClockSkew. The leaf and the
+	// CAs are backdated by at most a minute, so a larger skew would otherwise refuse a fresh set.
+	for _, at := range []time.Time{now, now.Add(maxClockSkew)} {
+		if !at.Before(pair.Leaf.NotAfter) { // expired then; an expired leaf is never accepted
+			continue
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(validCerts(bundle, at)) {
+			err = errors.New("ca.crt holds no CA that is valid now")
+			continue
+		}
+		if _, err = pair.Leaf.Verify(x509.VerifyOptions{
+			Roots: roots, Intermediates: intermediates, CurrentTime: at, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}); err == nil {
+			return &pair, nil
+		}
 	}
-	return &pair, nil
+	if err == nil {
+		err = errors.New("the serving certificate has expired")
+	}
+	return nil, err
 }

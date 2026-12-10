@@ -2,7 +2,14 @@ package servingcert
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"log/slog"
+	"math/big"
 	"sync/atomic"
 	"time"
 
@@ -96,7 +103,39 @@ var _ = Describe("NewFromSecret", func() {
 		Entry("an expired certificate", func() map[string][]byte {
 			return planned(time.Now().Add(-2 * 365 * 24 * time.Hour))
 		}),
+		Entry("a set issued by a leader whose clock runs 10 minutes ahead", func() map[string][]byte {
+			return planned(time.Now().Add(10 * time.Minute))
+		}),
+		Entry("a certificate for TLS clients only", func() map[string][]byte {
+			d := planned(time.Now())
+			ca, caKey, err := parseCA(d[KeySigningCert], d[KeySigningKey])
+			Expect(err).NotTo(HaveOccurred())
+			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			Expect(err).NotTo(HaveOccurred())
+			der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+				SerialNumber: big.NewInt(time.Now().UnixNano()),
+				Subject:      pkix.Name{CommonName: host},
+				DNSNames:     []string{host},
+				NotBefore:    time.Now().Add(-time.Minute),
+				NotAfter:     time.Now().Add(time.Hour),
+				KeyUsage:     x509.KeyUsageDigitalSignature,
+				ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			}, ca, &key.PublicKey, caKey)
+			Expect(err).NotTo(HaveOccurred())
+			keyDER, err := x509.MarshalECPrivateKey(key)
+			Expect(err).NotTo(HaveOccurred())
+			d[KeyCert] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+			d[KeyKey] = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+			return d
+		}),
 	)
+
+	It("loads a set issued by a leader whose clock runs 3 minutes ahead", func() {
+		data := planned(time.Now().Add(3 * time.Minute))
+		write(data)
+		Eventually(src.Ready).Should(BeTrue())
+		Expect(src.CAPEM()).To(Equal(data[KeyCA]))
+	})
 
 	It("keeps the certificate it has when the Secret is emptied", func() {
 		data := planned(time.Now())
