@@ -49,6 +49,20 @@ var _ = Describe("Provider cluster flags", func() {
 		Entry(nil, "--ca-retention"),
 	)
 
+	DescribeTable("refuse an interval under 1m, but take 0 and 1m",
+		func(flag string) {
+			Expect(parse(flag + "=59s")).To(Succeed())
+			Expect(ValidateProvider()).To(MatchError(And(ContainSubstring(flag), ContainSubstring("at least 1m0s"))))
+
+			Expect(parse(flag + "=1m")).To(Succeed())
+			Expect(ValidateProvider()).To(Succeed())
+			Expect(parse(flag + "=0")).To(Succeed())
+			Expect(ValidateProvider()).To(Succeed())
+		},
+		Entry(nil, "--token-refresh-interval"),
+		Entry(nil, "--describe-interval"),
+	)
+
 	It("refuse a value that is not a duration", func() {
 		Expect(parse("--describe-interval=often")).To(MatchError(ContainSubstring("describe-interval")))
 	})

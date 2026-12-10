@@ -132,7 +132,8 @@ var _ = Describe("Resolver settings", func() {
 		Entry("the hub default", 2*time.Minute, time.Duration(0), 2*time.Minute, ""),
 		Entry("the cluster's value over the hub default", 2*time.Minute, time.Minute, time.Minute, ""),
 		Entry("80% of the life for a longer value, logged once", time.Duration(0), 20*time.Minute, eighty, "80%"),
-		Entry("5 seconds at least", time.Duration(0), time.Second, 5*time.Second, ""),
+		Entry("1 minute at least, logged", time.Duration(0), time.Second, time.Minute, "minimum"),
+		Entry("1 minute at least for the hub default, logged", 30*time.Second, time.Duration(0), time.Minute, "minimum"),
 		Entry("the hub default for a negative value, logged once", 2*time.Minute, -time.Minute, 2*time.Minute, "negative"),
 	)
 
@@ -152,7 +153,8 @@ var _ = Describe("Resolver settings", func() {
 		Entry("5 minutes by default", time.Duration(0), time.Duration(0), 150*time.Second, ""),
 		Entry("the hub default", 10*time.Minute, time.Duration(0), 5*time.Minute, ""),
 		Entry("the cluster's value over the hub default", 10*time.Minute, 2*time.Minute, time.Minute, ""),
-		Entry("30 seconds at least, logged", time.Duration(0), 10*time.Second, 15*time.Second, "minimum"),
+		Entry("1 minute at least, logged", time.Duration(0), 10*time.Second, 30*time.Second, "minimum"),
+		Entry("1 minute at least for the hub default, logged", 30*time.Second, time.Duration(0), 30*time.Second, "minimum"),
 		Entry("the hub default for a negative value, logged", 10*time.Minute, -time.Minute, 5*time.Minute, "negative"),
 	)
 
@@ -170,7 +172,7 @@ var _ = Describe("Resolver settings", func() {
 		f.mustResolve(f.request(Settings{}))
 		f.clk.Step(time.Minute)
 
-		f.mustResolve(f.request(Settings{TokenRefreshInterval: 30 * time.Second}))
+		f.mustResolve(f.request(Settings{TokenRefreshInterval: time.Minute}))
 
 		Expect(f.describeCalls()).To(Equal(1))
 		Expect(f.credentialCalls()).To(Equal(2))

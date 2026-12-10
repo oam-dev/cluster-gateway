@@ -9,8 +9,12 @@ import (
 
 const (
 	defaultDescribeInterval = 5 * time.Minute
-	minDescribeInterval     = 30 * time.Second
 	defaultCARetention      = 168 * time.Hour
+	// MinTokenRefreshInterval and MinDescribeInterval are the smallest intervals a setting may ask for. The
+	// vela-core webhook refuses smaller annotation values, and the flags refuse them at startup; a smaller value
+	// that still reaches the resolver is raised to the minimum.
+	MinTokenRefreshInterval = time.Minute
+	MinDescribeInterval     = time.Minute
 )
 
 // Settings are a cluster's schedule settings. A zero value means the hub default, then the built-in one.
@@ -24,16 +28,21 @@ type Settings struct {
 type settings struct{ refresh, describe, retention time.Duration }
 
 // settings puts the request's settings over the hub defaults over the built-in ones. A negative request value
-// is ignored and a describe interval under the minimum is raised, each with one log line per cluster and value.
+// is ignored, and a token refresh or describe interval under its minimum is raised, each with one log line per
+// cluster and value.
 func (r *Resolver) settings(req Request) settings {
 	s := settings{
 		refresh:   r.requested(req.Cluster, "token refresh interval", req.Settings.TokenRefreshInterval, r.defaults.TokenRefreshInterval),
 		describe:  cmp.Or(r.requested(req.Cluster, "describe interval", req.Settings.DescribeInterval, r.defaults.DescribeInterval), defaultDescribeInterval),
 		retention: defaultCARetention,
 	}
-	if s.describe < minDescribeInterval {
-		r.logOnce(req.Cluster, "describe interval", s.describe, "Raising a describe interval to the minimum of 30s")
-		s.describe = minDescribeInterval
+	if s.refresh > 0 && s.refresh < MinTokenRefreshInterval {
+		r.logOnce(req.Cluster, "token refresh interval", s.refresh, "Raising a token refresh interval to the minimum of 1m")
+		s.refresh = MinTokenRefreshInterval
+	}
+	if s.describe < MinDescribeInterval {
+		r.logOnce(req.Cluster, "describe interval", s.describe, "Raising a describe interval to the minimum of 1m")
+		s.describe = MinDescribeInterval
 	}
 	if p := r.defaults.CARetention; p != nil {
 		s.retention = *p

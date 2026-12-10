@@ -443,8 +443,8 @@ values are Go durations, such as `90s`, `10m` or `24h`.
 
 | Setting | Flag | Annotation on the cluster Secret | Built-in default | Limits |
 | --- | --- | --- | --- | --- |
-| Token refresh interval | `--token-refresh-interval` | `cluster.core.oam.dev/token-refresh-interval` | 80% of the credential's life | Can only renew sooner. A value above 80% of the life falls back to 80%, with one log line. Under 5s is raised to 5s. |
-| Describe interval | `--describe-interval` | `cluster.core.oam.dev/describe-interval` | `5m` | Under 30s is raised to 30s, with one log line. |
+| Token refresh interval | `--token-refresh-interval` | `cluster.core.oam.dev/token-refresh-interval` | 80% of the credential's life | Can only renew sooner. A value above 80% of the life falls back to 80%, with one log line. At least `1m`: the flag refuses less, and a smaller annotation is raised to `1m`, with one log line. |
+| Describe interval | `--describe-interval` | `cluster.core.oam.dev/describe-interval` | `5m` | At least `1m`: the flag refuses less, and a smaller annotation is raised to `1m`, with one log line. |
 | CA retention | `--ca-retention` | `cluster.core.oam.dev/ca-retention` | `168h` | 0 drops a CA as soon as the provider stops returning it. |
 
 - The annotation wins over the flag, and the flag wins over the built-in
