@@ -82,6 +82,22 @@ var _ = Describe("NewFromSecret", func() {
 		Expect(changes.Load()).To(BeEquivalentTo(2))
 	})
 
+	DescribeTable("does not load a set clients would refuse",
+		func(data func() map[string][]byte) {
+			write(data())
+			Consistently(src.Ready, 300*time.Millisecond).Should(BeFalse())
+			Expect(changes.Load()).To(BeZero())
+		},
+		Entry("a certificate the bundle does not sign", func() map[string][]byte {
+			d := planned(time.Now())
+			d[KeyCA] = planned(time.Now())[KeyCA]
+			return d
+		}),
+		Entry("an expired certificate", func() map[string][]byte {
+			return planned(time.Now().Add(-2 * 365 * 24 * time.Hour))
+		}),
+	)
+
 	It("keeps the certificate it has when the Secret is emptied", func() {
 		data := planned(time.Now())
 		write(data)

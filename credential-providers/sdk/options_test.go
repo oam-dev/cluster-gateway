@@ -119,7 +119,11 @@ var _ = Describe("Options", func() {
 		Entry("certificate lifetime longer than the CA", func(o *Options) { o.CertLifetime, o.CALifetime = 2*time.Hour, time.Hour }, "longer than the CA"),
 		Entry("negative MaxConnectionAge", func(o *Options) { o.MaxConnectionAge = -time.Second }, "MaxConnectionAge"),
 		Entry("negative MaxConnectionAgeGrace", func(o *Options) { o.MaxConnectionAgeGrace = -time.Second }, "MaxConnectionAgeGrace"),
+		Entry("MaxConnectionAge under 30s", func(o *Options) { o.MaxConnectionAge = 29 * time.Second }, "MaxConnectionAge 29s must be at least 30s"),
+		Entry("MaxConnectionAgeGrace under the gateway's call timeout", func(o *Options) { o.MaxConnectionAgeGrace = 9 * time.Second }, "MaxConnectionAgeGrace 9s must be at least 10s"),
 		Entry("negative ShutdownDelay", func(o *Options) { o.ShutdownDelay = -time.Second }, "ShutdownDelay"),
+		Entry("negative CertLifetime", func(o *Options) { o.CertLifetime = -time.Hour }, "must not be negative"),
+		Entry("negative CALifetime", func(o *Options) { o.CALifetime = -time.Hour }, "must not be negative"),
 		Entry("renew deadline equal to lease duration", func(o *Options) {
 			o.LeaseDuration, o.RenewDeadline = 5*time.Second, 5*time.Second
 		}, "RenewDeadline"),

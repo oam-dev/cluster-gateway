@@ -157,7 +157,10 @@ func (r *Resolver) redescribe(ctx context.Context, reg *registration, req Reques
 	changed := false
 	r.cache.update(s, key, func(cur *entry) {
 		if cur.access.Endpoint != old.access.Endpoint {
-			return // another describe moved the cluster meanwhile; this answer is older than the one applied
+			// Another describe moved the cluster meanwhile; this answer is older than the one applied. The
+			// endpoint did change since the caller's request, so the caller retries rather than reporting CAMismatch.
+			changed = true
+			return
 		}
 		endpoint, ca := cur.access.Endpoint, cur.access.CA
 		cur.described(a, now, set.retention)

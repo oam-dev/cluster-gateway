@@ -72,7 +72,7 @@ func BindFlags(fs *pflag.FlagSet, o *Options) {
 	fs.StringVar(&o.HealthListenAddress, "health-listen-address", o.HealthListenAddress, "plaintext gRPC health listen address (default \":8081\")")
 	fs.StringVar(&o.AdvertiseAddress, "advertise-address", o.AdvertiseAddress, "host:port cluster-gateway dials (default \"credential-provider-<name>.<namespace>.svc:8443\")")
 	fs.StringVar(&o.DeploymentName, "deployment-name", o.DeploymentName, "Deployment that owns the registration Secret (default: env DEPLOYMENT_NAME)")
-	fs.StringVar(&o.CertFile, "tls-cert-file", o.CertFile, "serving certificate file; set with --tls-key-file and --tls-ca-file, else a self-signed certificate is used")
+	fs.StringVar(&o.CertFile, "tls-cert-file", o.CertFile, "serving certificate file; set with --tls-key-file and --tls-ca-file, else every pod serves the certificate in --serving-cert-secret")
 	fs.StringVar(&o.KeyFile, "tls-key-file", o.KeyFile, "serving key file")
 	fs.StringVar(&o.CAFile, "tls-ca-file", o.CAFile, "CA file clients must trust")
 	fs.StringVar(&o.CertSecretName, "serving-cert-secret", o.CertSecretName, "Secret that holds the serving certificate when no --tls-cert-file is set; the leader keeps it valid (default \"credential-provider-<name>-serving-cert\")")
@@ -163,6 +163,13 @@ func (o *Options) manageConfig() servingcert.ManageConfig {
 	}
 }
 
+// The smallest MaxConnectionAge and MaxConnectionAgeGrace validate accepts. The grace matches cluster-gateway's
+// 10s call timeout. Variables so specs can age connections out in milliseconds.
+var (
+	minMaxConnectionAge      = 30 * time.Second
+	minMaxConnectionAgeGrace = 10 * time.Second
+)
+
 func (o *Options) validate() error {
 	var errs []error
 	switch {
@@ -201,8 +208,12 @@ func (o *Options) validate() error {
 			errs = append(errs, err)
 		}
 	}
-	if o.MaxConnectionAge < 0 || o.MaxConnectionAgeGrace < 0 {
-		errs = append(errs, fmt.Errorf("MaxConnectionAge %s and MaxConnectionAgeGrace %s must not be negative", o.MaxConnectionAge, o.MaxConnectionAgeGrace))
+	// A grace under the caller's call timeout cuts calls still running; a very short age makes every call reconnect.
+	if o.MaxConnectionAge < minMaxConnectionAge {
+		errs = append(errs, fmt.Errorf("MaxConnectionAge %s must be at least %s", o.MaxConnectionAge, minMaxConnectionAge))
+	}
+	if o.MaxConnectionAgeGrace < minMaxConnectionAgeGrace {
+		errs = append(errs, fmt.Errorf("MaxConnectionAgeGrace %s must be at least %s, the call timeout of cluster-gateway", o.MaxConnectionAgeGrace, minMaxConnectionAgeGrace))
 	}
 	if o.ShutdownDelay < 0 {
 		errs = append(errs, fmt.Errorf("ShutdownDelay %s must not be negative", o.ShutdownDelay))

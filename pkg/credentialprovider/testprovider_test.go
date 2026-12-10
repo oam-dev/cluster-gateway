@@ -169,7 +169,7 @@ func (p *testProvider) DescribeCluster(ctx context.Context, r *v1alpha1.Describe
 	case desc != nil:
 		return desc, nil
 	}
-	if err := p.provider.Authorize(ctx, sdk.AuthorizeRequest{Method: sdk.MethodDescribeCluster, Cluster: r.GetCluster(), ConfigJSON: r.GetConfigJson()}); err != nil {
+	if err := p.provider.Authorize(ctx, sdk.AuthorizeRequest{Method: sdk.MethodDescribeCluster, Cluster: r.GetCluster(), ConfigJSON: r.GetConfigJson(), RequestID: r.GetRequestId()}); err != nil {
 		return nil, sdkStatus(err)
 	}
 	d, err := p.provider.DescribeCluster(ctx, sdk.DescribeRequest{Cluster: r.GetCluster(), ConfigJSON: r.GetConfigJson()})
@@ -208,7 +208,10 @@ func (p *testProvider) GetCredential(ctx context.Context, r *v1alpha1.Credential
 	case cred != nil:
 		return cred, nil
 	}
-	if err := p.provider.Authorize(ctx, sdk.AuthorizeRequest{Method: sdk.MethodGetCredential, Cluster: r.GetCluster(), ConfigJSON: r.GetConfigJson(), Endpoint: r.GetEndpoint()}); err != nil {
+	if err := p.provider.Authorize(ctx, sdk.AuthorizeRequest{
+		Method: sdk.MethodGetCredential, Cluster: r.GetCluster(), ConfigJSON: r.GetConfigJson(), Endpoint: r.GetEndpoint(),
+		RequestID: r.GetRequestId(), TriggeredBy: r.GetTriggeredBy(),
+	}); err != nil {
 		return nil, sdkStatus(err)
 	}
 	c, err := p.provider.GetCredential(ctx, sdk.CredentialRequest{Cluster: r.GetCluster(), ConfigJSON: r.GetConfigJson()})

@@ -37,6 +37,10 @@ var _ = Describe("Canonicalize", func() {
 		Entry("duplicate key", `{"roleArn":"a","roleArn":"b"}`),
 		Entry("duplicate key in a nested object", `{"a":{"b":1,"b":2}}`),
 		Entry("duplicate key in an object inside an array", `{"a":[{"b":1},{"c":1,"c":2}]}`),
+		Entry("a missing comma in an array", `[1 2]`),
+		Entry("a lone comma in an array", `[,]`),
+		Entry("a missing comma in a nested array", `{"a":[1 2]}`),
+		Entry("a missing comma between object members", `{"a":1 "b":2}`),
 	)
 
 	It("accepts the same key in different objects", func() {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -66,7 +67,7 @@ func (s *fromFiles) load() ([3][sha256.Size]byte, bool, error) {
 	}
 	// Clients trust only this CA, so a set whose CA does not sign the certificate (a half-done
 	// rotation, or files from different generations) would break every dial: keep the previous set.
-	if err := verifyChain(cert, roots); err != nil {
+	if err := verifyChain(cert, roots, notBefores(data[2])); err != nil {
 		return sums, false, fmt.Errorf("serving certificate %s is not signed by the CA in %s: %w", s.certFile, s.caFile, err)
 	}
 	s.mu.Lock()
@@ -123,26 +124,50 @@ func (s *fromFiles) Run(ctx context.Context, onChange func()) error {
 }
 
 // verifyChain checks that the leaf of cert chains to roots, using the rest of cert as
-// intermediates. Validity periods are checked at the leaf's NotBefore, so only the signatures
-// decide: expiry is cert-manager's concern, not a reason to refuse a reload.
-func verifyChain(cert tls.Certificate, roots *x509.CertPool) error {
+// intermediates. Only the signatures decide: expiry is cert-manager's concern, not a reason to
+// refuse a reload. The chain is checked at the leaf's NotBefore and, failing that, at the NotBefore
+// of each intermediate and CA (caTimes), so a CA renewed with the same key after the leaf was
+// issued still loads.
+func verifyChain(cert tls.Certificate, roots *x509.CertPool, caTimes []time.Time) error {
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {
 		return err
 	}
 	intermediates := x509.NewCertPool()
+	times := append([]time.Time{leaf.NotBefore}, caTimes...)
 	for _, der := range cert.Certificate[1:] {
 		c, err := x509.ParseCertificate(der)
 		if err != nil {
 			return err
 		}
 		intermediates.AddCert(c)
+		times = append(times, c.NotBefore)
 	}
-	_, err = leaf.Verify(x509.VerifyOptions{
-		Roots:         roots,
-		Intermediates: intermediates,
-		CurrentTime:   leaf.NotBefore,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
-	})
+	for _, at := range times {
+		if _, err = leaf.Verify(x509.VerifyOptions{
+			Roots:         roots,
+			Intermediates: intermediates,
+			CurrentTime:   at,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		}); err == nil {
+			return nil
+		}
+	}
 	return err
+}
+
+// notBefores returns the NotBefore of every certificate in a PEM bundle; blocks that do not
+// parse are skipped, since AppendCertsFromPEM skips them too.
+func notBefores(bundle []byte) []time.Time {
+	var out []time.Time
+	for {
+		var block *pem.Block
+		block, bundle = pem.Decode(bundle)
+		if block == nil {
+			return out
+		}
+		if c, err := x509.ParseCertificate(block.Bytes); err == nil && block.Type == "CERTIFICATE" {
+			out = append(out, c.NotBefore)
+		}
+	}
 }

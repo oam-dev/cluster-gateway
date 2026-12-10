@@ -320,7 +320,8 @@ func Describe(f Factory) bool {
 				Expect(err).NotTo(HaveOccurred())
 			})
 
-			ginkgo.It("StandbyFillsAnEmptyCertificateSecret", func() {
+			// standbyFills checks that a standby, which writes no registration, makes the certificate it serves.
+			standbyFills := func() {
 				Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
 				cert, err := client.CoreV1().Secrets(namespace).Get(context.Background(), certSecretName, metav1.GetOptions{})
 				Expect(err).NotTo(HaveOccurred())
@@ -329,22 +330,44 @@ func Describe(f Factory) bool {
 				Expect(c.GetToken()).NotTo(BeEmpty())
 				_, err = client.CoreV1().Secrets(namespace).Get(context.Background(), registration.SecretName(providerName), metav1.GetOptions{})
 				Expect(err).To(HaveOccurred(), "a standby writes no registration Secret")
+			}
+
+			ginkgo.Context("with the empty certificate Secret the chart creates", func() {
+				// Created before the SDK starts, so the startup Bootstrap finds it.
+				ginkgo.BeforeEach(func() {
+					_, err := client.CoreV1().Secrets(namespace).Create(context.Background(), &corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{Name: certSecretName, Namespace: namespace},
+					}, metav1.CreateOptions{})
+					Expect(err).NotTo(HaveOccurred())
+				})
+
+				ginkgo.It("StandbyFillsAnEmptyCertificateSecret", standbyFills)
 			})
 
-			ginkgo.It("StandbyServes", func() {
-				// What the leader would have written.
-				data, annotations, _, _, err := servingcert.Plan(nil, nil, []string{serverName}, servingcert.Lifetimes{}, time.Now())
-				Expect(err).NotTo(HaveOccurred())
-				_, err = client.CoreV1().Secrets(namespace).Create(context.Background(), &corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{Name: certSecretName, Namespace: namespace, Annotations: annotations}, Data: data,
-				}, metav1.CreateOptions{})
-				Expect(err).NotTo(HaveOccurred())
+			ginkgo.It("StandbyCreatesAMissingCertificateSecret", standbyFills)
 
-				Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
-				c, err := getCredential(dial(lis, trusting(data[servingcert.KeyCA])), goodToken, h.ValidConfig)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(c.GetToken()).NotTo(BeEmpty())
-				Expect(h.Cloud.Calls()).To(Equal(1))
+			ginkgo.Context("with the certificate Secret the leader wrote", func() {
+				var data map[string][]byte
+
+				// Created before the SDK starts: the startup Bootstrap would otherwise create the Secret first.
+				ginkgo.BeforeEach(func() {
+					var annotations map[string]string
+					var err error
+					data, annotations, _, _, err = servingcert.Plan(nil, nil, []string{serverName}, servingcert.Lifetimes{}, time.Now())
+					Expect(err).NotTo(HaveOccurred())
+					_, err = client.CoreV1().Secrets(namespace).Create(context.Background(), &corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{Name: certSecretName, Namespace: namespace, Annotations: annotations}, Data: data,
+					}, metav1.CreateOptions{})
+					Expect(err).NotTo(HaveOccurred())
+				})
+
+				ginkgo.It("StandbyServes", func() {
+					Eventually(health).WithTimeout(leaderWait).Should(Equal(healthpb.HealthCheckResponse_SERVING))
+					c, err := getCredential(dial(lis, trusting(data[servingcert.KeyCA])), goodToken, h.ValidConfig)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(c.GetToken()).NotTo(BeEmpty())
+					Expect(h.Cloud.Calls()).To(Equal(1))
+				})
 			})
 		})
 	})

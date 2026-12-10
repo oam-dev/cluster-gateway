@@ -562,6 +562,9 @@ var _ = Describe("Run", func() {
 
 	It("ages a client connection out with GOAWAY after MaxConnectionAge, and the client connects again", func() {
 		o := runOptions(client, "a")
+		prevAge, prevGrace := minMaxConnectionAge, minMaxConnectionAgeGrace
+		minMaxConnectionAge, minMaxConnectionAgeGrace = 0, 0
+		DeferCleanup(func() { minMaxConnectionAge, minMaxConnectionAgeGrace = prevAge, prevGrace })
 		o.MaxConnectionAge, o.MaxConnectionAgeGrace = 500*time.Millisecond, 200*time.Millisecond
 		in := startRun(&runProvider{}, o)
 		Eventually(healthOf(dial(in.healthLis, insecure.NewCredentials()))).Should(HaveEach(serving))

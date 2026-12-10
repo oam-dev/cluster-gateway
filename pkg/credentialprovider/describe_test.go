@@ -214,6 +214,36 @@ var _ = Describe("Resolver describe schedule", func() {
 			Expect(a.Token).To(Equal(moved.access.Token))
 		})
 
+		It("asks for a retry, not CAMismatch, when another describe moved the cluster during the forced describe", func() {
+			used := f.mustResolve(req).CA
+			hold, entered := make(chan struct{}), make(chan struct{}, 1)
+			f.prov.set(func() {
+				f.prov.describeHold, f.prov.describeEntered = hold, entered
+				f.prov.description = &v1alpha1.ClusterDescription{Endpoint: "https://slow.fake.invalid", CaPem: f.spokeCA}
+			})
+			rejected := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				rejected <- f.resolver.CertificateRejected(context.Background(), req, used)
+			}()
+			Eventually(entered).Should(Receive())
+
+			// The scheduled describe moves the cluster while the forced one is held.
+			f.prov.set(func() {
+				f.prov.describeHold = nil
+				f.prov.description = &v1alpha1.ClusterDescription{Endpoint: "https://moved.fake.invalid", CaPem: f.spokeCA}
+			})
+			f.clk.Step(interval)
+			resolveAndSettle()
+			Expect(described().Endpoint).To(Equal("https://moved.fake.invalid"))
+			close(hold)
+
+			var err error
+			Eventually(rejected).Should(Receive(&err))
+			Expect(err).To(MatchError(ContainSubstring("retry the request")))
+			Expect(described().Endpoint).To(Equal("https://moved.fake.invalid"))
+		})
+
 		It("does not apply a credential refresh for the endpoint the cluster moved from", func() {
 			used := f.mustResolve(req).CA
 			hold, entered := make(chan struct{}), make(chan struct{}, 1)

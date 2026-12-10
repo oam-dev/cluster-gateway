@@ -63,7 +63,7 @@ func Run(ctx context.Context, p Provider, o Options) error {
 
 	svc := newService(serviceConfig{
 		Provider:      p,
-		Authenticator: auth.New(o.KubeClient, auth.Audience(o.Name), o.AllowedCaller),
+		Authenticator: auth.New(o.KubeClient, auth.Audience(o.Name), o.AllowedCaller).WithLogger(o.Logger),
 		Validator:     validator,
 		Clock:         o.Clock,
 		Logger:        o.Logger,

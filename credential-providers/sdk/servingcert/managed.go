@@ -73,6 +73,10 @@ func (l Lifetimes) Stage() time.Duration {
 
 // Validate refuses lifetimes that leave no room for a CA change.
 func (l Lifetimes) Validate() error {
+	// Checked before the defaults, which replace every value <= 0: only 0 means the default.
+	if l.Cert < 0 || l.CA < 0 {
+		return fmt.Errorf("certificate lifetimes %s and %s must not be negative", l.Cert, l.CA)
+	}
 	l = l.withDefaults()
 	if l.Cert < 3*time.Second || l.CA < 3*time.Second {
 		return fmt.Errorf("certificate lifetimes %s and %s must be at least 3s", l.Cert, l.CA)
@@ -124,7 +128,7 @@ func Plan(data map[string][]byte, annotations map[string]string, hosts []string,
 		delete(d, KeyCert) // a certificate from the old CA cannot stay
 		if len(old) > 0 {
 			d[KeyPreviousCert] = old
-			a[AnnotationPrevious] = now.Add(stage).Format(time.RFC3339)
+			a[AnnotationPrevious] = now.Add(stage).Format(time.RFC3339Nano)
 		}
 		signing, signingKey = ca.cert, ca.key
 	}
@@ -134,7 +138,7 @@ func Plan(data map[string][]byte, annotations map[string]string, hosts []string,
 		since, perr := time.Parse(time.RFC3339, a[AnnotationNext])
 		if perr != nil || !now.Before(since.Add(stage)) {
 			d[KeyPreviousCert] = d[KeySigningCert]
-			a[AnnotationPrevious] = now.Add(stage).Format(time.RFC3339)
+			a[AnnotationPrevious] = now.Add(stage).Format(time.RFC3339Nano)
 			d[KeySigningCert], d[KeySigningKey] = d[KeyNextCert], d[KeyNextKey]
 			delete(d, KeyNextCert)
 			delete(d, KeyNextKey)
@@ -155,7 +159,7 @@ func Plan(data map[string][]byte, annotations map[string]string, hosts []string,
 				return nil, nil, false, time.Time{}, err
 			}
 			d[KeyNextCert], d[KeyNextKey] = ca.certPEM, ca.keyPEM
-			a[AnnotationNext] = now.Format(time.RFC3339)
+			a[AnnotationNext] = now.Format(time.RFC3339Nano)
 			deadlines = append(deadlines, now.Add(stage))
 		} else {
 			deadlines = append(deadlines, due)
@@ -179,7 +183,9 @@ func Plan(data map[string][]byte, annotations map[string]string, hosts []string,
 			return nil, nil, false, time.Time{}, err
 		}
 		d[KeyCert], d[KeyKey] = certPEM, keyPEM
-		leaf, _ = parseLeaf(certPEM, keyPEM, signing, hosts, now)
+		if leaf, lerr = parseLeaf(certPEM, keyPEM, signing, hosts, now); lerr != nil {
+			return nil, nil, false, time.Time{}, fmt.Errorf("the serving certificate just issued does not verify: %w", lerr)
+		}
 	}
 	deadlines = append(deadlines, renewAt(leaf))
 
@@ -403,7 +409,8 @@ func Manage(ctx context.Context, c ManageConfig) error {
 	}
 }
 
-// Bootstrap fills the Secret once if it holds no serving certificate yet, then returns. Every pod
+// Bootstrap fills the Secret once if it holds no usable serving certificate yet (none, a broken one,
+// or one that the bundle does not sign or that is expired), then returns. Every pod
 // may run it: a pod that starts while the leader does not keep the Secret (an older leader during
 // an upgrade) still gets a certificate. Two pods that fill the Secret at once conflict on its
 // resourceVersion, and the loser finds the winner's certificate on its next look. Renewals stay
@@ -412,8 +419,10 @@ func Bootstrap(ctx context.Context, c ManageConfig) {
 	secrets := c.Client.CoreV1().Secrets(c.Namespace)
 	for {
 		s, err := secrets.Get(ctx, c.Name, metav1.GetOptions{})
-		if err == nil && len(s.Data[KeyCert]) > 0 {
-			return
+		if err == nil {
+			if _, uerr := usableSet(s.Data[KeyCert], s.Data[KeyKey], s.Data[KeyCA], c.Clock.Now()); uerr == nil {
+				return
+			}
 		}
 		if err == nil || apierrors.IsNotFound(err) {
 			_, err = manageOnce(ctx, c, secrets)

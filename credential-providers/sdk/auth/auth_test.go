@@ -1,8 +1,10 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -86,21 +88,32 @@ var _ = Describe("Authenticator", func() {
 		Expect(sent[0].Spec.Token).To(Equal(token))
 	})
 
-	DescribeTable("rejects a bad review as Unauthenticated, naming the cause",
-		func(mutate func(*authnv1.TokenReviewStatus), cause string) {
+	DescribeTable("rejects a bad review as Unauthenticated with a fixed cause, and logs the details on the server",
+		func(mutate func(*authnv1.TokenReviewStatus), message string, logged ...string) {
+			var buf bytes.Buffer
+			authn.WithLogger(slog.New(slog.NewTextHandler(&buf, nil)))
 			mutate(&reply)
 			err := authn.Authenticate(ctxWithMD("Bearer " + token))
 			expectCode(err, codes.Unauthenticated)
-			Expect(status.Convert(err).Message()).To(ContainSubstring(cause))
+			Expect(status.Convert(err).Message()).To(Equal(message))
+			Expect(status.Convert(err).Message()).NotTo(ContainSubstring(caller), "a refused caller must not learn the allowed caller")
+			Expect(status.Convert(err).Message()).NotTo(ContainSubstring(audience), "a refused caller must not learn the expected audience")
+			for _, l := range logged {
+				Expect(buf.String()).To(ContainSubstring(l))
+			}
+			Expect(buf.String()).NotTo(ContainSubstring(token))
 		},
-		Entry("not authenticated", func(s *authnv1.TokenReviewStatus) { s.Authenticated = false }, "not authenticated"),
+		Entry("not authenticated", func(s *authnv1.TokenReviewStatus) { s.Authenticated = false },
+			"caller not allowed: token not authenticated", "cause=\"token not authenticated\""),
 		Entry("different username", func(s *authnv1.TokenReviewStatus) { s.User.Username = "system:serviceaccount:default:other" },
-			`"system:serviceaccount:default:other"`),
-		Entry("audience missing", func(s *authnv1.TokenReviewStatus) { s.Audiences = []string{"other"} }, `["other"]`),
+			"caller not allowed: not the allowed caller",
+			"username=system:serviceaccount:default:other", "allowed_caller="+caller),
+		Entry("audience missing", func(s *authnv1.TokenReviewStatus) { s.Audiences = []string{"other"} },
+			"caller not allowed: token audience not accepted", "audiences=[other]", "expected_audience="+audience),
 		Entry("status error message carrying the token", func(s *authnv1.TokenReviewStatus) {
 			s.Authenticated = false
 			s.Error = "invalid token " + token
-		}, "not authenticated"),
+		}, "caller not allowed: token not authenticated"),
 	)
 
 	DescribeTable("rejects bad metadata as Unauthenticated without a TokenReview",

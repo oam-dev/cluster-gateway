@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"log/slog"
 	"sync"
@@ -76,15 +77,15 @@ func (s *fromSecret) load(secret *corev1.Secret, onChange func()) {
 	if same {
 		return
 	}
-	pair, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil || len(validCerts(ca, time.Now())) == 0 {
+	pair, err := usableSet(certPEM, keyPEM, ca, time.Now())
+	if err != nil {
 		if len(certPEM)+len(keyPEM) > 0 {
-			s.logger.Warn("the serving certificate Secret holds no usable certificate; keeping the one loaded", "secret", s.namespace+"/"+s.name)
+			s.logger.Warn("the serving certificate Secret holds no usable certificate; keeping the one loaded", "secret", s.namespace+"/"+s.name, "error", err)
 		}
 		return
 	}
 	s.mu.Lock()
-	s.cert, s.ca, s.raw = &pair, ca, [2][]byte{certPEM, keyPEM}
+	s.cert, s.ca, s.raw = pair, ca, [2][]byte{certPEM, keyPEM}
 	s.mu.Unlock()
 	s.logger.Info("loaded the serving certificate", "secret", s.namespace+"/"+s.name, "not_after", pair.Leaf.NotAfter.UTC().Format(time.RFC3339))
 	onChange()
@@ -113,4 +114,31 @@ func (s *fromSecret) Run(ctx context.Context, onChange func()) error {
 	<-ctx.Done()
 	factory.Shutdown()
 	return nil
+}
+
+// usableSet returns the pair when it is a valid certificate and key, the certificate is valid at now,
+// and a CA of the bundle that is valid at now signed it. Anything else would be served to clients that
+// trust only the bundle and refuse it.
+func usableSet(certPEM, keyPEM, bundle []byte, now time.Time) (*tls.Certificate, error) {
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	valid := validCerts(bundle, now)
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(valid) {
+		return nil, errors.New("ca.crt holds no CA that is valid now")
+	}
+	intermediates := x509.NewCertPool()
+	for _, c := range pair.Certificate[1:] {
+		if ic, err := x509.ParseCertificate(c); err == nil {
+			intermediates.AddCert(ic)
+		}
+	}
+	if _, err := pair.Leaf.Verify(x509.VerifyOptions{
+		Roots: roots, Intermediates: intermediates, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	}); err != nil {
+		return nil, err
+	}
+	return &pair, nil
 }

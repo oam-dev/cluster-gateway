@@ -253,6 +253,52 @@ var _ = Describe("NewFromFiles", func() {
 		Expect(err).To(MatchError(ContainSubstring("not signed by the CA")))
 	})
 
+	It("loads a certificate whose CA was renewed with the same key after it was issued", func() {
+		caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		Expect(err).NotTo(HaveOccurred())
+		ca := func(notBefore time.Time) (*x509.Certificate, []byte) {
+			tmpl := &x509.Certificate{
+				SerialNumber:          big.NewInt(notBefore.UnixNano()),
+				Subject:               pkix.Name{CommonName: "test-ca"},
+				NotBefore:             notBefore,
+				NotAfter:              time.Now().Add(time.Hour),
+				IsCA:                  true,
+				BasicConstraintsValid: true,
+				KeyUsage:              x509.KeyUsageCertSign,
+			}
+			der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &caKey.PublicKey, caKey)
+			Expect(err).NotTo(HaveOccurred())
+			c, err := x509.ParseCertificate(der)
+			Expect(err).NotTo(HaveOccurred())
+			return c, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		}
+		original, _ := ca(time.Now().Add(-time.Hour))
+		_, renewedPEM := ca(time.Now().Add(-10 * time.Minute))
+
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		Expect(err).NotTo(HaveOccurred())
+		leafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()),
+			Subject:      pkix.Name{CommonName: host},
+			DNSNames:     []string{host},
+			NotBefore:    time.Now().Add(-50 * time.Minute),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}, original, &key.PublicKey, caKey)
+		Expect(err).NotTo(HaveOccurred())
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		Expect(err).NotTo(HaveOccurred())
+		publish(pemSet{
+			cert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+			key:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+			ca:   renewedPEM,
+		})
+
+		_, err = NewFromFiles(certFile, keyFile, caFile, poll, nil)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
 	It("logs reload failures to the logger it was given", func() {
 		publish(newPEMSet())
 		var buf syncBuffer

@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+
+	"github.com/oam-dev/cluster-gateway/pkg/credentialprovider"
 )
 
 // The hub defaults for Provider clusters; a cluster Secret's annotations override them per cluster.
@@ -13,10 +15,6 @@ var (
 	DescribeInterval     = 5 * time.Minute
 	CARetention          = 168 * time.Hour
 )
-
-// minProviderInterval is the smallest token refresh and describe interval, as the vela-core webhook enforces for
-// the annotations. It matches credentialprovider.MinTokenRefreshInterval and MinDescribeInterval.
-const minProviderInterval = time.Minute
 
 func ValidateProvider() error {
 	for flag, d := range map[string]time.Duration{
@@ -28,13 +26,16 @@ func ValidateProvider() error {
 			return fmt.Errorf("%s must not be negative", flag)
 		}
 	}
-	// 0 means the built-in default for both intervals.
-	for flag, d := range map[string]time.Duration{
-		"--token-refresh-interval": TokenRefreshInterval,
-		"--describe-interval":      DescribeInterval,
+	// 0 means the built-in default for both intervals. The minimums are the resolver's, so the two cannot drift.
+	for _, f := range []struct {
+		flag       string
+		value, min time.Duration
+	}{
+		{"--token-refresh-interval", TokenRefreshInterval, credentialprovider.MinTokenRefreshInterval},
+		{"--describe-interval", DescribeInterval, credentialprovider.MinDescribeInterval},
 	} {
-		if d > 0 && d < minProviderInterval {
-			return fmt.Errorf("%s must be 0 or at least %s, got %s", flag, minProviderInterval, d)
+		if f.value > 0 && f.value < f.min {
+			return fmt.Errorf("%s must be 0 or at least %s, got %s", f.flag, f.min, f.value)
 		}
 	}
 	return nil

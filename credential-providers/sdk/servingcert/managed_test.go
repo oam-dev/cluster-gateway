@@ -59,6 +59,22 @@ func trusted(data map[string][]byte, bundlePEM []byte, at time.Time) error {
 }
 
 var _ = Describe("Plan", func() {
+	It("waits a full stage before it promotes a new CA, also with sub-second stages", func() {
+		lt := Lifetimes{Cert: 3 * time.Second, CA: 10 * time.Second} // a stage of 500ms
+		t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		d, a, _, _, err := Plan(nil, nil, []string{host}, lt, t0)
+		Expect(err).NotTo(HaveOccurred())
+		due := t0.Add(6900 * time.Millisecond) // past two thirds of the CA's life, at .9s
+		d, a, _, _, err = Plan(d, a, []string{host}, lt, due)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(d).To(HaveKey(KeyNextCert), "the CA is due, so a new CA joins the bundle")
+
+		d, _, _, _, err = Plan(d, a, []string{host}, lt, due.Add(100*time.Millisecond))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(d).To(HaveKey(KeyNextCert), "100ms is less than the 500ms stage: the new CA must not be promoted yet")
+	})
+
 	var (
 		lt    Lifetimes
 		now   time.Time
@@ -278,6 +294,31 @@ var _ = Describe("Manage", func() {
 		Bootstrap(context.Background(), cfg)
 		Expect(secret().ResourceVersion).To(Equal(filled.ResourceVersion))
 	})
+
+	DescribeTable("repairs a Secret whose certificate clients would refuse, leader or not",
+		func(data func() map[string][]byte) {
+			_, err := client.CoreV1().Secrets(ns).Create(context.Background(), &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}, Data: data(),
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			Bootstrap(context.Background(), cfg)
+
+			repaired := secret()
+			Expect(trusted(repaired.Data, repaired.Data[KeyCA], clk.Now())).To(Succeed())
+		},
+		Entry("a tls.crt that is not a certificate", func() map[string][]byte {
+			return map[string][]byte{KeyCert: []byte("not a certificate"), KeyKey: []byte("not a key")}
+		}),
+		Entry("a certificate from a CA the bundle does not hold", func() map[string][]byte {
+			d, _, _, _, err := Plan(nil, nil, []string{host}, Lifetimes{}, clk.Now())
+			Expect(err).NotTo(HaveOccurred())
+			other, _, _, _, err := Plan(nil, nil, []string{host}, Lifetimes{}, clk.Now())
+			Expect(err).NotTo(HaveOccurred())
+			d[KeyCA] = other[KeyCA]
+			return d
+		}),
+	)
 
 	It("renews on time and stops when ctx ends", func() {
 		ctx, cancel := context.WithCancel(context.Background())

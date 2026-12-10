@@ -47,7 +47,7 @@ type HealthChecker interface {
 }
 ```
 
-A `Credential` holds either `Token`, or `ClientCertPEM` and `ClientKeyPEM`, never both. Set `Expiration`. A credential without one is not cached. A malformed credential (neither a token nor a certificate, both, a certificate without its key, or one that has already expired) is not returned: the caller gets `Unavailable`, so cluster-gateway reports it as the retryable `ProviderUnavailable`. That is deliberate: a cached credential can still be served while the provider is fixed. A provider that does not use the SDK and sends a malformed credential gets `ProviderIncompatible` from the gateway instead.
+A `Credential` holds either `Token`, or `ClientCertPEM` and `ClientKeyPEM`, never both. Set `Expiration`. A credential without one is not cached. A malformed credential (neither a token nor a certificate, both, a certificate without its key, or one that has already expired) is not returned: the caller gets `Unavailable`, so cluster-gateway reports it as the retryable `ProviderUnavailable`. That is deliberate: a cached credential can still be served while the provider is fixed. A provider that does not use the SDK and sends a credential of the wrong shape (neither a token nor a certificate, both, or a certificate without its key) gets `ProviderIncompatible` from the gateway instead. An expired credential still gets the retryable `ProviderUnavailable`, because the gateway checks expiry first.
 
 Mark errors so the SDK returns the right gRPC code:
 
@@ -126,12 +126,12 @@ func main() {
 | `CertSecretName` | `--serving-cert-secret` | `credential-provider-<name>-serving-cert` | The Secret that holds the serving certificate when no TLS files are set. See [Serving certificate](#serving-certificate). |
 | `CertLifetime` | `--serving-cert-validity` | 8760h (1 year) | Validity of a serving certificate the leader issues. Not longer than `CALifetime`. |
 | `CALifetime` | `--ca-validity` | 87600h (10 years) | Validity of a CA the leader creates. |
-| `MaxConnectionAge` | `--max-connection-age` | 5m | How long a client connection may live before the pod sends GOAWAY (gRPC adds up to 10% jitter). The client connects again through the Service, so connections spread across the pods, and a pod that is not ready loses its connections within this time. |
-| `MaxConnectionAgeGrace` | `--max-connection-age-grace` | 15s | How long calls still running on an aged connection may take before it is closed. Keep it above the caller's call timeout (10s in cluster-gateway). |
+| `MaxConnectionAge` | `--max-connection-age` | 5m | How long a client connection may live before the pod sends GOAWAY (gRPC adds up to 10% jitter). The client connects again through the Service, so connections spread across the pods, and a pod that is not ready loses its connections within this time plus the jitter (at most 1.1 times it), and then `MaxConnectionAgeGrace` for the calls still running. At least 30s. |
+| `MaxConnectionAgeGrace` | `--max-connection-age-grace` | 15s | How long calls still running on an aged connection may take before it is closed. At least 10s, the call timeout of cluster-gateway. |
 | `ShutdownDelay` | `--shutdown-delay` | 5s | How long a stopping pod keeps answering, reported `NOT_SERVING`, before it closes its connections. |
-| `LeaseDuration` | `--leader-elect-lease-duration` | 15s | At least 1s. |
-| `RenewDeadline` | `--leader-elect-renew-deadline` | 10s | Must be shorter than the lease duration. |
-| `RetryPeriod` | `--leader-elect-retry-period` | 2s | Also the retry interval for writing the registration Secret. |
+| `LeaseDuration` | `--leader-elect-lease-duration` | 15s | At least 1s, and a whole number of seconds (the Lease records seconds). |
+| `RenewDeadline` | `--leader-elect-renew-deadline` | 10s | Must be shorter than the lease duration and longer than 1.2 times the retry period. |
+| `RetryPeriod` | `--leader-elect-retry-period` | 2s | Positive, and short enough that 1.2 times it stays under the renew deadline. Also the retry interval for writing the registration Secret. |
 | `HealthCheckInterval` | `--health-check-interval` | 30s | How often `HealthChecker.Check` runs on every pod, and the deadline of each `Check`. |
 | `ExtraRegistrationData` | none | none | Extra keys for the registration Secret. The SDK's own keys are reserved. |
 
@@ -169,7 +169,7 @@ Each pod keeps its own credential and description caches. Two pods may each call
 
 ## Serving certificate
 
-Without TLS files, every pod serves the certificate in the Secret `credential-provider-<name>-serving-cert` and reloads it when the Secret changes, without a restart. The leader keeps it valid. A pod that finds the Secret without a certificate fills it itself, leader or not, so a new pod serves even while an older leader that does not keep the Secret still holds the Lease (during an upgrade); two pods that fill it at once conflict on its `resourceVersion`, and one certificate wins. The Secret holds:
+Without TLS files, every pod serves the certificate in the Secret named by `CertSecretName` (`--serving-cert-secret`, default `credential-provider-<name>-serving-cert`) and reloads it when the Secret changes, without a restart. The leader keeps it valid. A pod that finds the Secret without a usable certificate (none, a broken one, one the bundle does not sign, or an expired one) fills it itself, leader or not, so a new pod serves even while an older leader that does not keep the Secret still holds the Lease (during an upgrade); two pods that fill it at once conflict on its `resourceVersion`, and one certificate wins. The Secret holds:
 
 | Key | Content |
 | --- | --- |
@@ -184,7 +184,7 @@ The leader renews the serving certificate when two thirds of its life have passe
 2. The new CA signs a new serving certificate. Every pod loads it. The old CA stays in `ca.crt`, so a pod that still serves the old certificate stays trusted.
 3. The old CA leaves `ca.crt`.
 
-So cluster-gateway never meets a certificate from a CA that it does not trust. `ca.crt` lists its CAs oldest first, so it changes only in steps 1 and 3; each change makes cluster-gateway open a new connection. If the signing key is lost or the Secret is emptied, the leader starts again with a new CA and keeps the still valid CAs of the old bundle for one stage. Pods keep the certificate they loaded while the Secret holds no usable one.
+So cluster-gateway never meets a certificate from a CA that it does not trust. `ca.crt` lists its CAs oldest first, so it changes only in steps 1 and 3; each change makes cluster-gateway open a new connection. If the signing CA or its key is lost but `ca.crt` remains, the leader starts again with a new CA and keeps the still valid CAs of that `ca.crt` for one stage. If the whole Secret is emptied, there is no old bundle to keep: the leader starts with a new CA only, and cluster-gateway refuses a pod that still serves a certificate from the old CA until the pod loads the new one. Pods keep the certificate they loaded while the Secret holds no usable one.
 
 Create the Secret empty before you install, so the provider needs only `get`, `list`, `watch` and `update` on it (a missing Secret is created, which needs `create` on Secrets) (see [RBAC](#rbac)). Keep it when you uninstall the provider, or delete it to start with a new CA. The Secret holds the CA key: anyone who can read it can issue a certificate that cluster-gateway trusts for this provider.
 
@@ -196,13 +196,21 @@ Run the provider in the namespace where cluster-gateway reads cluster Secrets. T
 
 Set `DEPLOYMENT_NAME` and `POD_NAME` in the container, for example with the downward API for `POD_NAME`.
 
-The caller must present a service account token whose audience is `cluster-gateway.cluster.core.oam.dev/credential-provider/<name>`. The provider checks it with a TokenReview for that audience and admits only `--allowed-caller`.
+The caller must present a service account token whose audience is `cluster-gateway.cluster.core.oam.dev/credential-provider/<name>`. The provider checks it with a TokenReview for that audience and admits only `--allowed-caller`. Any other caller gets `Unauthenticated` with one of these messages, which never name the allowed caller or the expected audience:
+
+| Message | Cause |
+| --- | --- |
+| `caller not allowed: token not authenticated` | The TokenReview did not authenticate the token. |
+| `caller not allowed: not the allowed caller` | The token belongs to another username. |
+| `caller not allowed: token audience not accepted` | The token is not for the provider's audience. |
+
+The provider's log has the details: a `refused a credential provider caller` line with the cause, the reviewed username, and the allowed caller or the audiences. Look there when a wrong `--allowed-caller` or audience refuses cluster-gateway.
 
 On shutdown a pod reports `NOT_SERVING` at once, keeps answering for `ShutdownDelay` while the Service drops it, then stops the gRPC servers within 5 seconds. Stopping sends GOAWAY, so cluster-gateway connects again through the Service and reaches another pod. `Run` can take up to the renew deadline more to return, because the leader hands the Lease back. Set `terminationGracePeriodSeconds` above the sum. The Kubernetes default of 30 seconds covers the default 10-second renew deadline.
 
 ### RBAC
 
-The SDK needs only these permissions. This example is for a provider named `fake` in `vela-system`, with the service account `fake-provider`. `create` cannot be limited to a resource name, so the create rules have no `resourceNames`. Create the serving certificate Secret empty in advance, as the example does; the leader then only updates it. Without it, the leader creates the Secret, which the `create` rule for the registration Secret allows.
+The SDK needs only these permissions. This example is for a provider named `fake` in `vela-system`, with the service account `fake-provider` and the default `CertSecretName`; with another `--serving-cert-secret`, use that name in the serving certificate rule. `create` cannot be limited to a resource name, so the create rules have no `resourceNames`. Create the serving certificate Secret empty in advance, as the example does; the leader then only updates it. Without it, the leader creates the Secret, which the `create` rule for the registration Secret allows.
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
