@@ -263,7 +263,7 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating cluster proxy client config %s", cluster.Name))
 		return
 	}
-	if p.impersonate || utilfeature.DefaultFeatureGate.Enabled(featuregates.ClientIdentityPenetration) {
+	if p.impersonate || utilfeature.DefaultFeatureGate.Enabled(featuregates.ClientIdentityPenetration) || p.penetratesFor(request) {
 		cfg.Impersonate = p.getImpersonationConfig(request)
 	}
 	rt, err := restclient.TransportFor(cfg)
@@ -343,6 +343,16 @@ type ErrorResponderFunc func(w http.ResponseWriter, req *http.Request, err error
 
 func (e ErrorResponderFunc) Error(w http.ResponseWriter, req *http.Request, err error) {
 	e(w, req, err)
+}
+
+// penetratesFor reports whether the cluster's or the global proxy configuration
+// forwards the identity of the caller of req.
+func (p *proxyHandler) penetratesFor(req *http.Request) bool {
+	user, ok := request.UserFrom(req.Context())
+	if !ok {
+		return false
+	}
+	return p.clusterGateway.Spec.ProxyConfig.PenetratesFor(user) || GlobalClusterGatewayProxyConfiguration.PenetratesFor(user)
 }
 
 func (p *proxyHandler) getImpersonationConfig(req *http.Request) restclient.ImpersonationConfig {

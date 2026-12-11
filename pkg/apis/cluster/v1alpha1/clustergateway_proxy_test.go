@@ -364,3 +364,104 @@ func TestClusterGatewayProxyRequestEscaper(t *testing.T) {
 		})
 	}
 }
+
+func TestProxyHandlerPenetratesConfiguredGroups(t *testing.T) {
+	penetrate := func(groups ...string) *ClusterGatewayProxyConfiguration {
+		return &ClusterGatewayProxyConfiguration{Spec: ClusterGatewayProxyConfigurationSpec{
+			ClientIdentityPenetration: &ClientIdentityPenetrationConfig{Groups: groups},
+		}}
+	}
+	privileged := ClientIdentityExchanger{Rules: []ClientIdentityExchangeRule{{
+		Name:   "ux",
+		Type:   PrivilegedIdentityExchanger,
+		Source: &IdentityExchangerSource{Group: pointer.String("ux")},
+	}}}
+	cases := map[string]struct {
+		global        *ClusterGatewayProxyConfiguration
+		cluster       *ClusterGatewayProxyConfiguration
+		groups        []string
+		query         string
+		expectedUser  string
+		expectedGroup []string
+	}{
+		"no configuration keeps the credential's identity": {
+			global: &ClusterGatewayProxyConfiguration{},
+			groups: []string{"client"},
+		},
+		"a caller in a configured group is impersonated": {
+			global:        penetrate("client"),
+			groups:        []string{"client", "system:authenticated"},
+			expectedUser:  "alice",
+			expectedGroup: []string{"client", "system:authenticated"},
+		},
+		"a caller in no configured group keeps the credential's identity": {
+			global: penetrate("client"),
+			groups: []string{"other"},
+		},
+		"a group configured on the cluster is impersonated": {
+			global:        &ClusterGatewayProxyConfiguration{},
+			cluster:       penetrate("client"),
+			groups:        []string{"client"},
+			expectedUser:  "alice",
+			expectedGroup: []string{"client"},
+		},
+		"an exchanger rule still applies first": {
+			global: func() *ClusterGatewayProxyConfiguration {
+				c := penetrate("client")
+				c.Spec.ClientIdentityExchanger = privileged
+				return c
+			}(),
+			groups: []string{"client", "ux"},
+		},
+		"impersonate=true without a configured group is unchanged": {
+			global:        &ClusterGatewayProxyConfiguration{},
+			groups:        []string{"other"},
+			query:         "impersonate=true",
+			expectedUser:  "alice",
+			expectedGroup: []string{"other"},
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			saved := GlobalClusterGatewayProxyConfiguration
+			GlobalClusterGatewayProxyConfiguration = c.global
+			t.Cleanup(func() { GlobalClusterGatewayProxyConfiguration = saved })
+
+			var receivingReq *http.Request
+			endpointSvr := httptest.NewTLSServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+				receivingReq = req
+				resp.WriteHeader(200)
+			}))
+			defer endpointSvr.Close()
+			parent := &fakeParentStorage{obj: &ClusterGateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "myName"},
+				Spec: ClusterGatewaySpec{
+					ProxyConfig: c.cluster,
+					Access: ClusterAccess{
+						Endpoint: &ClusterEndpoint{Type: ClusterEndpointTypeConst, Const: &ClusterEndpointConst{
+							Address: endpointSvr.URL, Insecure: pointer.Bool(true),
+						}},
+						Credential: &ClusterAccessCredential{Type: CredentialTypeServiceAccountToken, ServiceAccountToken: "myToken"},
+					},
+				},
+			}}
+			ctx := request.WithRequestInfo(context.TODO(), &request.RequestInfo{Verb: "get"})
+			opts := &ClusterGatewayProxyOptions{Path: "/abc", Impersonate: c.query == "impersonate=true"}
+			handler, err := (&ClusterGatewayProxy{Parent: parent}).Connect(ctx, "myName", opts, nil)
+			require.NoError(t, err)
+			caller := &user.DefaultInfo{Name: "alice", Groups: c.groups}
+			svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handler.ServeHTTP(w, r.WithContext(request.WithUser(r.Context(), caller)))
+			}))
+			defer svr.Close()
+
+			resp, err := svr.Client().Get(svr.URL + apiPrefix + "myName" + apiSuffix + "/foo")
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, 200, resp.StatusCode)
+			assert.Equal(t, c.expectedUser, receivingReq.Header.Get("Impersonate-User"))
+			assert.Equal(t, c.expectedGroup, receivingReq.Header.Values("Impersonate-Group"))
+			assert.Equal(t, []string{"Bearer myToken"}, receivingReq.Header.Values("Authorization"))
+		})
+	}
+}

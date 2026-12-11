@@ -41,6 +41,18 @@ type ClusterGatewayProxyConfiguration struct {
 
 type ClusterGatewayProxyConfigurationSpec struct {
 	ClientIdentityExchanger `json:"clientIdentityExchanger"`
+	// ClientIdentityPenetration forwards the identity of the callers it lists
+	// to the managed cluster, as the ClientIdentityPenetration feature gate
+	// does for every caller.
+	ClientIdentityPenetration *ClientIdentityPenetrationConfig `json:"clientIdentityPenetration,omitempty"`
+}
+
+// ClientIdentityPenetrationConfig selects the callers whose requests are sent
+// to the managed cluster as themselves, impersonated with the cluster's
+// credential, instead of as the credential's own identity. A caller in any of
+// Groups is selected. The ClientIdentityExchanger rules still apply first.
+type ClientIdentityPenetrationConfig struct {
+	Groups []string `json:"groups,omitempty"`
 }
 
 type ClientIdentityExchanger struct {
@@ -92,6 +104,20 @@ func LoadGlobalClusterGatewayProxyConfig() error {
 		return err
 	}
 	return yaml.Unmarshal(bs, GlobalClusterGatewayProxyConfiguration)
+}
+
+// PenetratesFor reports whether the configuration forwards the identity of
+// userInfo: whether userInfo is in one of the ClientIdentityPenetration groups.
+func (in *ClusterGatewayProxyConfiguration) PenetratesFor(userInfo user.Info) bool {
+	if in == nil || in.Spec.ClientIdentityPenetration == nil || userInfo == nil {
+		return false
+	}
+	for _, group := range in.Spec.ClientIdentityPenetration.Groups {
+		if slices.Contains(userInfo.GetGroups(), group) {
+			return true
+		}
+	}
+	return false
 }
 
 func ExchangeIdentity(exchanger *ClientIdentityExchanger, userInfo user.Info, cluster string) (matched bool, ruleName string, projected *rest.ImpersonationConfig, err error) {

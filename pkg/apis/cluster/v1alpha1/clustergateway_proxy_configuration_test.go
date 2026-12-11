@@ -170,3 +170,15 @@ func TestExchangeIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestPenetratesFor(t *testing.T) {
+	config := &ClusterGatewayProxyConfiguration{Spec: ClusterGatewayProxyConfigurationSpec{
+		ClientIdentityPenetration: &ClientIdentityPenetrationConfig{Groups: []string{"client", "tenant"}},
+	}}
+	require.True(t, config.PenetratesFor(&user.DefaultInfo{Name: "a", Groups: []string{"system:authenticated", "tenant"}}))
+	require.False(t, config.PenetratesFor(&user.DefaultInfo{Name: "a", Groups: []string{"client-admin"}}))
+	require.False(t, config.PenetratesFor(nil))
+	require.False(t, (&ClusterGatewayProxyConfiguration{}).PenetratesFor(&user.DefaultInfo{Groups: []string{"client"}}))
+	var unset *ClusterGatewayProxyConfiguration
+	require.False(t, unset.PenetratesFor(&user.DefaultInfo{Groups: []string{"client"}}))
+}
