@@ -1,5 +1,6 @@
 apiVersion: cluster.core.oam.dev/v1alpha1
 kind: ClusterGatewayProxyConfiguration
+# Global configuration only: pass this file with --cluster-gateway-proxy-config.
 spec:
   clientIdentityPenetration:
     # Callers in these groups reach the managed cluster as themselves.

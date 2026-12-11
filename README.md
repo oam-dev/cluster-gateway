@@ -139,9 +139,10 @@ to send requests to managed clusters with identity impersonated. By default,
 the impersonated identity is consistent with the identity in the incoming requests.
 
 To pass the identity of some callers only, leave the feature flag off and list their groups under
-`spec.clientIdentityPenetration.groups` in the proxy configuration (global or per cluster, set up as below). A caller in any
-listed group is impersonated, and every other caller is not. The exchange rules still apply first, so a caller matched by a
-rule gets that rule's identity. See the [example](https://github.com/oam-dev/cluster-gateway/tree/master/examples/client-identity-penetration/config.yaml).
+`spec.clientIdentityPenetration.groups` in the global proxy configuration (`--cluster-gateway-proxy-config`, below). A caller
+in any listed group is impersonated. Every other caller keeps the current behaviour: it is impersonated only when it asks with
+`impersonate=true`. The exchange rules still apply first, so a caller matched by a rule gets that rule's identity, and a matched
+rule that fails refuses the request. See the [example](https://github.com/oam-dev/cluster-gateway/tree/master/examples/client-identity-penetration/config.yaml).
 
 In the cases that the identity in different clusters are not aligned, the [ClientIdentityExchanger](https://github.com/oam-dev/cluster-gateway/issues/120)
 feature would be helpful to make projections. You can use either the global configuration

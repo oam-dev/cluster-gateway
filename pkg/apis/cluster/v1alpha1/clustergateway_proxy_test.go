@@ -303,13 +303,33 @@ func TestGetImpersonationConfig(t *testing.T) {
 	}}}}
 
 	ctx := request.WithUser(base, &user.DefaultInfo{Name: "test", Groups: []string{"group"}})
-	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "local"}, h.getImpersonationConfig(baseReq.WithContext(ctx)))
+	got, err := h.getImpersonationConfig(baseReq.WithContext(ctx))
+	require.NoError(t, err)
+	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "local"}, got)
 
 	ctx = request.WithUser(base, &user.DefaultInfo{Name: "test", Groups: []string{"group-test"}})
-	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "global"}, h.getImpersonationConfig(baseReq.WithContext(ctx)))
+	got, err = h.getImpersonationConfig(baseReq.WithContext(ctx))
+	require.NoError(t, err)
+	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "global"}, got)
 
 	ctx = request.WithUser(base, &user.DefaultInfo{Name: "tester", Groups: []string{"group-test"}})
-	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "tester", Groups: []string{"group-test"}}, h.getImpersonationConfig(baseReq.WithContext(ctx)))
+	got, err = h.getImpersonationConfig(baseReq.WithContext(ctx))
+	require.NoError(t, err)
+	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "tester", Groups: []string{"group-test"}}, got)
+
+	// A matching rule that cannot exchange the identity refuses the request
+	// instead of dereferencing a missing result.
+	GlobalClusterGatewayProxyConfiguration.Spec.ClientIdentityExchanger.Rules = []ClientIdentityExchangeRule{{
+		Name:   "external",
+		Type:   ExternalIdentityExchanger,
+		Source: &IdentityExchangerSource{User: pointer.String("tester")},
+	}}
+	_, err = h.getImpersonationConfig(baseReq.WithContext(ctx))
+	require.ErrorContains(t, err, "rule `external`")
+	h.clusterGateway.Spec.ProxyConfig.Spec.ClientIdentityExchanger.Rules[0].Type = "Unknown"
+	ctx = request.WithUser(base, &user.DefaultInfo{Name: "test", Groups: []string{"group"}})
+	_, err = h.getImpersonationConfig(baseReq.WithContext(ctx))
+	require.ErrorContains(t, err, "rule `group-matcher`")
 }
 
 func TestClusterGatewayProxyRequestEscaper(t *testing.T) {
@@ -383,6 +403,7 @@ func TestProxyHandlerPenetratesConfiguredGroups(t *testing.T) {
 		query         string
 		expectedUser  string
 		expectedGroup []string
+		expectedCode  int
 	}{
 		"no configuration keeps the credential's identity": {
 			global: &ClusterGatewayProxyConfiguration{},
@@ -398,12 +419,23 @@ func TestProxyHandlerPenetratesConfiguredGroups(t *testing.T) {
 			global: penetrate("client"),
 			groups: []string{"other"},
 		},
-		"a group configured on the cluster is impersonated": {
-			global:        &ClusterGatewayProxyConfiguration{},
-			cluster:       penetrate("client"),
-			groups:        []string{"client"},
-			expectedUser:  "alice",
-			expectedGroup: []string{"client"},
+		"groups are read from the global configuration only": {
+			global:  &ClusterGatewayProxyConfiguration{},
+			cluster: penetrate("client"),
+			groups:  []string{"client"},
+		},
+		"a matching rule that fails refuses the request": {
+			global: func() *ClusterGatewayProxyConfiguration {
+				c := penetrate("client")
+				c.Spec.ClientIdentityExchanger = ClientIdentityExchanger{Rules: []ClientIdentityExchangeRule{{
+					Name:   "external",
+					Type:   ExternalIdentityExchanger,
+					Source: &IdentityExchangerSource{Group: pointer.String("client")},
+				}}}
+				return c
+			}(),
+			groups:       []string{"client"},
+			expectedCode: http.StatusInternalServerError,
 		},
 		"an exchanger rule still applies first": {
 			global: func() *ClusterGatewayProxyConfiguration {
@@ -458,6 +490,11 @@ func TestProxyHandlerPenetratesConfiguredGroups(t *testing.T) {
 			resp, err := svr.Client().Get(svr.URL + apiPrefix + "myName" + apiSuffix + "/foo")
 			require.NoError(t, err)
 			defer resp.Body.Close()
+			if c.expectedCode != 0 {
+				require.Equal(t, c.expectedCode, resp.StatusCode)
+				assert.Nil(t, receivingReq, "a refused request does not reach the cluster")
+				return
+			}
 			require.Equal(t, 200, resp.StatusCode)
 			assert.Equal(t, c.expectedUser, receivingReq.Header.Get("Impersonate-User"))
 			assert.Equal(t, c.expectedGroup, receivingReq.Header.Values("Impersonate-Group"))

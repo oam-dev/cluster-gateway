@@ -264,7 +264,12 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 		return
 	}
 	if p.impersonate || utilfeature.DefaultFeatureGate.Enabled(featuregates.ClientIdentityPenetration) || p.penetratesFor(request) {
-		cfg.Impersonate = p.getImpersonationConfig(request)
+		impersonate, err := p.getImpersonationConfig(request)
+		if err != nil {
+			responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed exchanging identity for cluster %s", cluster.Name))
+			return
+		}
+		cfg.Impersonate = impersonate
 	}
 	rt, err := restclient.TransportFor(cfg)
 	if err != nil {
@@ -345,17 +350,21 @@ func (e ErrorResponderFunc) Error(w http.ResponseWriter, req *http.Request, err 
 	e(w, req, err)
 }
 
-// penetratesFor reports whether the cluster's or the global proxy configuration
-// forwards the identity of the caller of req.
+// penetratesFor reports whether the global proxy configuration forwards the
+// identity of the caller of req. A cluster's own configuration is loaded only
+// when the ClientIdentityPenetration gate is on, so it is not consulted here.
 func (p *proxyHandler) penetratesFor(req *http.Request) bool {
 	user, ok := request.UserFrom(req.Context())
 	if !ok {
 		return false
 	}
-	return p.clusterGateway.Spec.ProxyConfig.PenetratesFor(user) || GlobalClusterGatewayProxyConfiguration.PenetratesFor(user)
+	return GlobalClusterGatewayProxyConfiguration.PenetratesFor(user)
 }
 
-func (p *proxyHandler) getImpersonationConfig(req *http.Request) restclient.ImpersonationConfig {
+// getImpersonationConfig is the identity to impersonate for the caller of req.
+// A matching exchange rule that fails is an error: the request is refused
+// rather than sent with another identity.
+func (p *proxyHandler) getImpersonationConfig(req *http.Request) (restclient.ImpersonationConfig, error) {
 	user, _ := request.UserFrom(req.Context())
 	if p.clusterGateway.Spec.ProxyConfig != nil {
 		matched, ruleName, projected, err := ExchangeIdentity(&p.clusterGateway.Spec.ProxyConfig.Spec.ClientIdentityExchanger, user, p.parentName)
@@ -363,8 +372,11 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) restclient.Impe
 			klog.Errorf("exchange identity with cluster config error: %v", err)
 		}
 		if matched {
+			if err != nil {
+				return restclient.ImpersonationConfig{}, errors.Wrapf(err, "rule `%s` in the proxy config from cluster `%s`", ruleName, p.clusterGateway.Name)
+			}
 			klog.Infof("identity exchanged with rule `%s` in the proxy config from cluster `%s`", ruleName, p.clusterGateway.Name)
-			return *projected
+			return *projected, nil
 		}
 	}
 	matched, ruleName, projected, err := ExchangeIdentity(&GlobalClusterGatewayProxyConfiguration.Spec.ClientIdentityExchanger, user, p.parentName)
@@ -372,14 +384,17 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) restclient.Impe
 		klog.Errorf("exchange identity with global config error: %v", err)
 	}
 	if matched {
+		if err != nil {
+			return restclient.ImpersonationConfig{}, errors.Wrapf(err, "rule `%s` in the proxy config from global config", ruleName)
+		}
 		klog.Infof("identity exchanged with rule `%s` in the proxy config from global config", ruleName)
-		return *projected
+		return *projected, nil
 	}
 	return restclient.ImpersonationConfig{
 		UserName: user.GetName(),
 		Groups:   user.GetGroups(),
 		Extra:    user.GetExtra(),
-	}
+	}, nil
 }
 
 // NewClusterGatewayProxyRequestEscaper wrap the base http.Handler and escape

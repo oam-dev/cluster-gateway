@@ -489,7 +489,7 @@ func schema_pkg_apis_cluster_v1alpha1_ClusterGatewayProxyConfigurationSpec(ref c
 					},
 					"clientIdentityPenetration": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ClientIdentityPenetration forwards the identity of the callers it lists to the managed cluster, as the ClientIdentityPenetration feature gate does for every caller.",
+							Description: "ClientIdentityPenetration forwards the identity of the callers it lists to the managed cluster, as the ClientIdentityPenetration feature gate does for every caller. It is read from the global configuration (--cluster-gateway-proxy-config) only.",
 							Ref:         ref("github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClientIdentityPenetrationConfig"),
 						},
 					},

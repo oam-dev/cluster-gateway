@@ -43,7 +43,8 @@ type ClusterGatewayProxyConfigurationSpec struct {
 	ClientIdentityExchanger `json:"clientIdentityExchanger"`
 	// ClientIdentityPenetration forwards the identity of the callers it lists
 	// to the managed cluster, as the ClientIdentityPenetration feature gate
-	// does for every caller.
+	// does for every caller. It is read from the global configuration
+	// (--cluster-gateway-proxy-config) only.
 	ClientIdentityPenetration *ClientIdentityPenetrationConfig `json:"clientIdentityPenetration,omitempty"`
 }
 
