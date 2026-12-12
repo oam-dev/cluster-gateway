@@ -308,13 +308,19 @@ func TestGetImpersonationConfig(t *testing.T) {
 	}}}}
 
 	ctx := request.WithUser(base, &user.DefaultInfo{Name: "test", Groups: []string{"group"}})
-	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "local"}, h.getImpersonationConfig(baseReq.WithContext(ctx)))
+	got, err := h.getImpersonationConfig(baseReq.WithContext(ctx))
+	require.NoError(t, err)
+	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "local"}, got)
 
 	ctx = request.WithUser(base, &user.DefaultInfo{Name: "test", Groups: []string{"group-test"}})
-	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "global"}, h.getImpersonationConfig(baseReq.WithContext(ctx)))
+	got, err = h.getImpersonationConfig(baseReq.WithContext(ctx))
+	require.NoError(t, err)
+	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "global"}, got)
 
 	ctx = request.WithUser(base, &user.DefaultInfo{Name: "tester", Groups: []string{"group-test"}})
-	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "tester", Groups: []string{"group-test"}}, h.getImpersonationConfig(baseReq.WithContext(ctx)))
+	got, err = h.getImpersonationConfig(baseReq.WithContext(ctx))
+	require.NoError(t, err)
+	require.Equal(t, clientgorest.ImpersonationConfig{UserName: "tester", Groups: []string{"group-test"}}, got)
 }
 
 func TestClusterGatewayProxyRequestEscaper(t *testing.T) {
