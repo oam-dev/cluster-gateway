@@ -18,12 +18,16 @@ package v1alpha1
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/pointer"
+
+	"github.com/oam-dev/cluster-gateway/pkg/config"
 )
 
 func TestExchangeIdentity(t *testing.T) {
@@ -144,6 +148,15 @@ func TestExchangeIdentity(t *testing.T) {
 			Projected: nil,
 			Error:     fmt.Errorf("ExternalIdentityExchanger is not implemented"),
 		},
+		"invalid-pattern-matches-no-caller": {
+			Exchanger: &ClientIdentityExchanger{Rules: []ClientIdentityExchangeRule{{
+				Name:   "invalid-pattern",
+				Type:   PrivilegedIdentityExchanger,
+				Source: &IdentityExchangerSource{GroupPattern: pointer.String("team-[a")},
+			}}},
+			UserInfo: &user.DefaultInfo{Name: "test", Groups: []string{"team-a"}},
+			Matched:  false,
+		},
 		"no-match": {
 			Exchanger: &ClientIdentityExchanger{Rules: []ClientIdentityExchangeRule{{
 				Name:   "cluster-pattern-match",
@@ -173,12 +186,86 @@ func TestExchangeIdentity(t *testing.T) {
 
 func TestPenetratesFor(t *testing.T) {
 	config := &ClusterGatewayProxyConfiguration{Spec: ClusterGatewayProxyConfigurationSpec{
-		ClientIdentityPenetration: &ClientIdentityPenetrationConfig{Groups: []string{"client", "tenant"}},
+		ClientIdentityPenetration: &ClientIdentityPenetrationConfig{Groups: []string{"team-a", "team-b"}},
 	}}
-	require.True(t, config.PenetratesFor(&user.DefaultInfo{Name: "a", Groups: []string{"system:authenticated", "tenant"}}))
-	require.False(t, config.PenetratesFor(&user.DefaultInfo{Name: "a", Groups: []string{"client-admin"}}))
+	require.True(t, config.PenetratesFor(&user.DefaultInfo{Name: "a", Groups: []string{"system:authenticated", "team-b"}}))
+	require.False(t, config.PenetratesFor(&user.DefaultInfo{Name: "a", Groups: []string{"team-a-admin"}}))
 	require.False(t, config.PenetratesFor(nil))
-	require.False(t, (&ClusterGatewayProxyConfiguration{}).PenetratesFor(&user.DefaultInfo{Groups: []string{"client"}}))
+	require.False(t, (&ClusterGatewayProxyConfiguration{}).PenetratesFor(&user.DefaultInfo{Groups: []string{"team-a"}}))
 	var unset *ClusterGatewayProxyConfiguration
-	require.False(t, unset.PenetratesFor(&user.DefaultInfo{Groups: []string{"client"}}))
+	require.False(t, unset.PenetratesFor(&user.DefaultInfo{Groups: []string{"team-a"}}))
+}
+
+func TestLoadGlobalClusterGatewayProxyConfig(t *testing.T) {
+	cases := map[string]struct {
+		file   string
+		groups []string
+		rules  int
+		err    string
+	}{
+		"groups and rules": {
+			file: `apiVersion: cluster.core.oam.dev/v1alpha1
+kind: ClusterGatewayProxyConfiguration
+spec:
+  clientIdentityPenetration:
+    groups: [team-a]
+  clientIdentityExchanger:
+    rules:
+      - name: platform
+        type: PrivilegedIdentityExchanger
+        source:
+          groupPattern: "platform-.*"
+`,
+			groups: []string{"team-a"},
+			rules:  1,
+		},
+		"a misspelled key loads without groups": {
+			file: `spec:
+  clientIdentityPenetrations:
+    groups: [team-a]
+`,
+		},
+		"an empty group is refused": {
+			file: `spec:
+  clientIdentityPenetration:
+    groups: [team-a, ""]
+`,
+			err: "spec.clientIdentityPenetration.groups[1] is empty",
+		},
+		"a pattern that does not compile is refused": {
+			file: `spec:
+  clientIdentityExchanger:
+    rules:
+      - name: platform
+        type: PrivilegedIdentityExchanger
+        source:
+          userPattern: "platform-[a"
+`,
+			err: "rules[0] (platform) source.userPattern",
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			savedConfig, savedPath := GlobalClusterGatewayProxyConfiguration, config.ClusterGatewayProxyConfigPath
+			t.Cleanup(func() {
+				GlobalClusterGatewayProxyConfiguration, config.ClusterGatewayProxyConfigPath = savedConfig, savedPath
+			})
+			GlobalClusterGatewayProxyConfiguration = &ClusterGatewayProxyConfiguration{}
+			config.ClusterGatewayProxyConfigPath = filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(config.ClusterGatewayProxyConfigPath, []byte(c.file), 0o600))
+
+			err := LoadGlobalClusterGatewayProxyConfig()
+			if c.err != "" {
+				require.ErrorContains(t, err, c.err)
+				return
+			}
+			require.NoError(t, err)
+			var groups []string
+			if penetration := GlobalClusterGatewayProxyConfiguration.Spec.ClientIdentityPenetration; penetration != nil {
+				groups = penetration.Groups
+			}
+			require.Equal(t, c.groups, groups)
+			require.Len(t, GlobalClusterGatewayProxyConfiguration.Spec.Rules, c.rules)
+		})
+	}
 }

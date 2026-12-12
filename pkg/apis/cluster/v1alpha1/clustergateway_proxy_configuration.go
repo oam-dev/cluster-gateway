@@ -17,14 +17,18 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/client-go/rest"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/strings/slices"
 
 	"github.com/oam-dev/cluster-gateway/pkg/config"
@@ -104,7 +108,66 @@ func LoadGlobalClusterGatewayProxyConfig() error {
 	if err != nil {
 		return err
 	}
-	return yaml.Unmarshal(bs, GlobalClusterGatewayProxyConfiguration)
+	if err := yaml.Unmarshal(bs, GlobalClusterGatewayProxyConfiguration); err != nil {
+		return err
+	}
+	// An unknown key is only logged, so that a file written for another
+	// version still loads; a misspelled key would otherwise be dropped unseen.
+	if err := decodeStrict(bs); err != nil {
+		klog.Warningf("proxy config %s: %v", config.ClusterGatewayProxyConfigPath, err)
+	}
+	if err := GlobalClusterGatewayProxyConfiguration.Validate(); err != nil {
+		return fmt.Errorf("proxy config %s: %w", config.ClusterGatewayProxyConfigPath, err)
+	}
+	if penetration := GlobalClusterGatewayProxyConfiguration.Spec.ClientIdentityPenetration; penetration != nil && len(penetration.Groups) > 0 {
+		klog.Infof("proxy config %s: callers in groups %v are impersonated", config.ClusterGatewayProxyConfigPath, penetration.Groups)
+	} else {
+		klog.Infof("proxy config %s: no client identity penetration groups", config.ClusterGatewayProxyConfigPath)
+	}
+	return nil
+}
+
+func decodeStrict(bs []byte) error {
+	js, err := yaml.ToJSON(bs)
+	if err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(js))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(&ClusterGatewayProxyConfiguration{})
+}
+
+// Validate refuses a configuration with an empty penetration group or an
+// exchange rule pattern that is not a valid regular expression.
+func (in *ClusterGatewayProxyConfiguration) Validate() error {
+	if penetration := in.Spec.ClientIdentityPenetration; penetration != nil {
+		for i, group := range penetration.Groups {
+			if strings.TrimSpace(group) == "" {
+				return fmt.Errorf("spec.clientIdentityPenetration.groups[%d] is empty", i)
+			}
+		}
+	}
+	for i, rule := range in.Spec.ClientIdentityExchanger.Rules {
+		if rule.Source == nil {
+			continue
+		}
+		for _, source := range []struct {
+			field   string
+			pattern *string
+		}{
+			{"userPattern", rule.Source.UserPattern},
+			{"groupPattern", rule.Source.GroupPattern},
+			{"clusterPattern", rule.Source.ClusterPattern},
+		} {
+			if source.pattern == nil {
+				continue
+			}
+			if _, err := regexp.Compile(*source.pattern); err != nil {
+				return fmt.Errorf("spec.clientIdentityExchanger.rules[%d] (%s) source.%s: %w", i, rule.Name, source.field, err)
+			}
+		}
+	}
+	return nil
 }
 
 // PenetratesFor reports whether the configuration forwards the identity of
@@ -149,15 +212,15 @@ func exchangeIdentity(rule *ClientIdentityExchangeRule, userInfo user.Info, clus
 	return true, nil, fmt.Errorf("unknown exchanger type: %s", rule.Type)
 }
 
-// denyQuery return true when the pattern is valid and could be used as regular expression,
-// and the given query does not match the pattern, otherwise return false
+// denyQuery return true when the given query does not match the pattern. A
+// pattern that is not a valid regular expression matches no query.
 func (in *IdentityExchangerSource) denyQuery(pattern *string, query string) bool {
 	if pattern == nil {
 		return false
 	}
 	matched, err := regexp.Match(*pattern, []byte(query))
 	if err != nil {
-		return false
+		return true
 	}
 	return !matched
 }

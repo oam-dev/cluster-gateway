@@ -151,3 +151,8 @@ or the cluster configuration for declaring the identity exchange rules, like the
 For global configuration, you need to set up the `--cluster-gateway-proxy-config=<the configuration file path>`
 to enable it. For cluster configuration, you can set the annotation `cluster.core.oam.dev/cluster-gateway-proxy-configuration`
 value to enable the configuration for the requests to the attached cluster.
+
+The global configuration is read once, at startup: the gateway logs the groups it impersonates, warns about keys it does not
+know, and does not start with an empty group or a rule pattern that is not a valid regular expression. In a cluster
+configuration, such a pattern matches no caller. Impersonation headers sent by the caller are not forwarded, and a caller with
+no user name is refused when its identity would be passed.
