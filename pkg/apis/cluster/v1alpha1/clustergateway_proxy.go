@@ -258,6 +258,14 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 	newReq.URL.RawQuery = unescapeQueryValues(request.URL.Query()).Encode()
 	newReq.RequestURI = newReq.URL.RequestURI()
 
+	// Impersonation headers sent by the caller are dropped: the only identity
+	// sent to the managed cluster is the one chosen below.
+	for key := range newReq.Header {
+		if strings.HasPrefix(key, "Impersonate-") {
+			newReq.Header.Del(key)
+		}
+	}
+
 	cfg, err := NewConfigFromCluster(request.Context(), cluster)
 	if err != nil {
 		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating cluster proxy client config %s", cluster.Name))
@@ -365,7 +373,10 @@ func (p *proxyHandler) penetratesFor(req *http.Request) bool {
 // A matching exchange rule that fails is an error: the request is refused
 // rather than sent with another identity.
 func (p *proxyHandler) getImpersonationConfig(req *http.Request) (restclient.ImpersonationConfig, error) {
-	user, _ := request.UserFrom(req.Context())
+	user, ok := request.UserFrom(req.Context())
+	if !ok || user == nil {
+		return restclient.ImpersonationConfig{}, errors.New("the request has no caller to impersonate")
+	}
 	if p.clusterGateway.Spec.ProxyConfig != nil {
 		matched, ruleName, projected, err := ExchangeIdentity(&p.clusterGateway.Spec.ProxyConfig.Spec.ClientIdentityExchanger, user, p.parentName)
 		if err != nil {
@@ -389,6 +400,11 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) (restclient.Imp
 		}
 		klog.Infof("identity exchanged with rule `%s` in the proxy config from global config", ruleName)
 		return *projected, nil
+	}
+	// client-go sends no impersonation headers for an empty user name, which
+	// would send the request as the cluster's credential.
+	if user.GetName() == "" {
+		return restclient.ImpersonationConfig{}, errors.New("the caller has no user name to impersonate")
 	}
 	return restclient.ImpersonationConfig{
 		UserName: user.GetName(),

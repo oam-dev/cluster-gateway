@@ -27,7 +27,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/endpoints/request"
+	feature "k8s.io/apiserver/pkg/util/feature"
+	k8stesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/utils/pointer"
+
+	"github.com/oam-dev/cluster-gateway/pkg/featuregates"
 )
 
 // A matching rule that cannot exchange the identity refuses the request
@@ -71,58 +75,86 @@ func TestProxyHandlerPenetratesConfiguredGroups(t *testing.T) {
 		}}
 	}
 	privileged := ClientIdentityExchanger{Rules: []ClientIdentityExchangeRule{{
-		Name:   "ux",
+		Name:   "platform",
 		Type:   PrivilegedIdentityExchanger,
-		Source: &IdentityExchangerSource{Group: pointer.String("ux")},
+		Source: &IdentityExchangerSource{Group: pointer.String("platform")},
 	}}}
 	cases := map[string]struct {
 		global        *ClusterGatewayProxyConfiguration
 		cluster       *ClusterGatewayProxyConfiguration
+		caller        string
 		groups        []string
 		query         string
+		gate          bool
+		header        http.Header
 		expectedUser  string
 		expectedGroup []string
 		expectedCode  int
 	}{
 		"no configuration keeps the credential's identity": {
 			global: &ClusterGatewayProxyConfiguration{},
-			groups: []string{"client"},
+			groups: []string{"team-a"},
 		},
 		"a caller in a configured group is impersonated": {
-			global:        penetrate("client"),
-			groups:        []string{"client", "system:authenticated"},
+			global:        penetrate("team-a"),
+			groups:        []string{"team-a", "system:authenticated"},
 			expectedUser:  "alice",
-			expectedGroup: []string{"client", "system:authenticated"},
+			expectedGroup: []string{"team-a", "system:authenticated"},
 		},
 		"a caller in no configured group keeps the credential's identity": {
-			global: penetrate("client"),
+			global: penetrate("team-a"),
 			groups: []string{"other"},
 		},
 		"groups are read from the global configuration only": {
 			global:  &ClusterGatewayProxyConfiguration{},
-			cluster: penetrate("client"),
-			groups:  []string{"client"},
+			cluster: penetrate("team-a"),
+			groups:  []string{"team-a"},
 		},
 		"a matching rule that fails refuses the request": {
 			global: func() *ClusterGatewayProxyConfiguration {
-				c := penetrate("client")
+				c := penetrate("team-a")
 				c.Spec.ClientIdentityExchanger = ClientIdentityExchanger{Rules: []ClientIdentityExchangeRule{{
 					Name:   "external",
 					Type:   ExternalIdentityExchanger,
-					Source: &IdentityExchangerSource{Group: pointer.String("client")},
+					Source: &IdentityExchangerSource{Group: pointer.String("team-a")},
 				}}}
 				return c
 			}(),
-			groups:       []string{"client"},
+			groups:       []string{"team-a"},
 			expectedCode: http.StatusInternalServerError,
 		},
 		"an exchanger rule still applies first": {
 			global: func() *ClusterGatewayProxyConfiguration {
-				c := penetrate("client")
+				c := penetrate("team-a")
 				c.Spec.ClientIdentityExchanger = privileged
 				return c
 			}(),
-			groups: []string{"client", "ux"},
+			groups: []string{"team-a", "platform"},
+		},
+		"the feature gate still impersonates every caller": {
+			global:        &ClusterGatewayProxyConfiguration{},
+			groups:        []string{"other"},
+			gate:          true,
+			expectedUser:  "alice",
+			expectedGroup: []string{"other"},
+		},
+		"impersonation headers from the caller are not forwarded": {
+			global: &ClusterGatewayProxyConfiguration{},
+			groups: []string{"other"},
+			header: http.Header{"Impersonate-User": {"admin"}, "Impersonate-Group": {"system:masters"}},
+		},
+		"impersonation headers from the caller do not add to the impersonated identity": {
+			global:        penetrate("team-a"),
+			groups:        []string{"team-a"},
+			header:        http.Header{"Impersonate-User": {"admin"}, "Impersonate-Group": {"system:masters"}},
+			expectedUser:  "alice",
+			expectedGroup: []string{"team-a"},
+		},
+		"a caller with no user name is refused": {
+			global:       penetrate("team-a"),
+			caller:       "-",
+			groups:       []string{"team-a"},
+			expectedCode: http.StatusInternalServerError,
 		},
 		"impersonate=true without a configured group is unchanged": {
 			global:        &ClusterGatewayProxyConfiguration{},
@@ -137,6 +169,9 @@ func TestProxyHandlerPenetratesConfiguredGroups(t *testing.T) {
 			saved := GlobalClusterGatewayProxyConfiguration
 			GlobalClusterGatewayProxyConfiguration = c.global
 			t.Cleanup(func() { GlobalClusterGatewayProxyConfiguration = saved })
+			if c.gate {
+				k8stesting.SetFeatureGateDuringTest(t, feature.DefaultMutableFeatureGate, featuregates.ClientIdentityPenetration, true)
+			}
 
 			var receivingReq *http.Request
 			endpointSvr := httptest.NewTLSServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
@@ -164,13 +199,22 @@ func TestProxyHandlerPenetratesConfiguredGroups(t *testing.T) {
 				},
 				finishFunc: func(int) {},
 			}
-			caller := &user.DefaultInfo{Name: "alice", Groups: c.groups}
+			name := "alice"
+			if c.caller == "-" {
+				name = ""
+			}
+			caller := &user.DefaultInfo{Name: name, Groups: c.groups}
 			svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				handler.ServeHTTP(w, r.WithContext(request.WithUser(r.Context(), caller)))
 			}))
 			defer svr.Close()
 
-			resp, err := svr.Client().Get(svr.URL + apiPrefix + "myName" + apiSuffix + "/foo")
+			req, err := http.NewRequest(http.MethodGet, svr.URL+apiPrefix+"myName"+apiSuffix+"/foo", nil)
+			require.NoError(t, err)
+			for key, values := range c.header {
+				req.Header[key] = values
+			}
+			resp, err := svr.Client().Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 			if c.expectedCode != 0 {
