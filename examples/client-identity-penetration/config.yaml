@@ -1,0 +1,16 @@
+apiVersion: cluster.core.oam.dev/v1alpha1
+kind: ClusterGatewayProxyConfiguration
+# Global configuration only: pass this file with --cluster-gateway-proxy-config.
+spec:
+  clientIdentityPenetration:
+    # Callers in these groups reach the managed cluster as themselves.
+    groups:
+      - tenants
+  clientIdentityExchanger:
+    rules:
+      # A rule still applies first: a caller in both groups keeps the
+      # gateway's own credential.
+      - name: super-user
+        source:
+          group: sudoer
+        type: PrivilegedIdentityExchanger
