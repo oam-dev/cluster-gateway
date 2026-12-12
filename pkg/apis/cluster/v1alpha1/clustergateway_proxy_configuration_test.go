@@ -272,7 +272,19 @@ spec:
         target:
           groups: [mapped]
 `,
-			err: "rules[0] (mapping): target has groups or a uid but no user",
+			err: "rules[0] (mapping): target has no user",
+		},
+		"a static mapping to an empty target is refused": {
+			file: `spec:
+  clientIdentityExchanger:
+    rules:
+      - name: mapping
+        type: StaticMappingIdentityExchanger
+        source:
+          group: platform
+        target: {}
+`,
+			err: "rules[0] (mapping): target has no user",
 		},
 		"a pattern that does not compile is refused": {
 			file: `spec:

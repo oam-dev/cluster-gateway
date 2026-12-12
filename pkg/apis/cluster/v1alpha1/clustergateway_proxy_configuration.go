@@ -139,8 +139,9 @@ func decodeStrict(bs []byte) error {
 
 // Validate refuses a configuration with an empty penetration group, or an
 // exchange rule that cannot produce an identity: an unknown type, a static
-// mapping without a target or without a user, or a pattern that is not a
-// valid regular expression.
+// mapping without a target user, or a pattern that is not a valid regular
+// expression. An ExternalIdentityExchanger rule is accepted; a request it
+// matches is refused.
 func (in *ClusterGatewayProxyConfiguration) Validate() error {
 	if penetration := in.Spec.ClientIdentityPenetration; penetration != nil {
 		for i, group := range penetration.Groups {
@@ -159,8 +160,8 @@ func (in *ClusterGatewayProxyConfiguration) Validate() error {
 			if rule.Target == nil {
 				return fmt.Errorf("spec.clientIdentityExchanger.rules[%d] (%s): %s has no target", i, rule.Name, rule.Type)
 			}
-			if rule.Target.User == "" && (len(rule.Target.Groups) > 0 || rule.Target.UID != "") {
-				return fmt.Errorf("spec.clientIdentityExchanger.rules[%d] (%s): target has groups or a uid but no user", i, rule.Name)
+			if rule.Target.User == "" {
+				return fmt.Errorf("spec.clientIdentityExchanger.rules[%d] (%s): target has no user", i, rule.Name)
 			}
 		default:
 			return fmt.Errorf("spec.clientIdentityExchanger.rules[%d] (%s): unknown type %q", i, rule.Name, rule.Type)
@@ -218,7 +219,8 @@ func exchangeIdentity(rule *ClientIdentityExchangeRule, userInfo user.Info, clus
 	case PrivilegedIdentityExchanger:
 		return true, &rest.ImpersonationConfig{}, nil
 	case StaticMappingIdentityExchanger:
-		if rule.Target == nil {
+		// An empty target would send the request as the cluster's credential.
+		if rule.Target == nil || (rule.Target.User == "" && len(rule.Target.Groups) == 0 && rule.Target.UID == "") {
 			return true, nil, fmt.Errorf("StaticMappingIdentityExchanger has no target")
 		}
 		return true, &rest.ImpersonationConfig{

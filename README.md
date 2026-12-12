@@ -154,7 +154,8 @@ value to enable the configuration for the requests to the attached cluster.
 
 The global configuration is read once, at startup: the gateway logs the groups it impersonates, warns about keys it does not
 know, and does not start with an empty group, a group with surrounding spaces, or an exchange rule that cannot produce an
-identity (an unknown type, a static mapping without a target or with groups but no user, or a pattern that is not a valid
-regular expression). In a cluster configuration, such a pattern matches no caller and such a rule refuses the requests it
-matches. Impersonation headers sent by the caller are not forwarded, and a caller with no user name is refused when its
+identity (an unknown type, a static mapping without a target user, or a pattern that is not a valid regular expression).
+An `ExternalIdentityExchanger` rule, which is not implemented, is accepted at startup and refuses the requests it matches. In
+a cluster configuration, such a pattern matches no caller, and a static mapping without a target, or whose identity has no
+user name, refuses the requests it matches. Impersonation headers sent by the caller are not forwarded, and a caller with no user name is refused when its
 identity would be passed.
