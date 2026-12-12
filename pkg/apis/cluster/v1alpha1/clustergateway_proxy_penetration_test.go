@@ -123,6 +123,33 @@ func TestProxyHandlerPenetratesConfiguredGroups(t *testing.T) {
 			groups:       []string{"team-a"},
 			expectedCode: http.StatusInternalServerError,
 		},
+		"a mapped identity with groups but no user name is refused": {
+			global: func() *ClusterGatewayProxyConfiguration {
+				c := penetrate("team-a")
+				c.Spec.ClientIdentityExchanger = ClientIdentityExchanger{Rules: []ClientIdentityExchangeRule{{
+					Name:   "groups-only",
+					Type:   StaticMappingIdentityExchanger,
+					Source: &IdentityExchangerSource{Group: pointer.String("team-a")},
+					Target: &IdentityExchangerTarget{Groups: []string{"mapped"}},
+				}}}
+				return c
+			}(),
+			groups:       []string{"team-a"},
+			expectedCode: http.StatusInternalServerError,
+		},
+		"a static mapping without a target in the cluster's configuration is refused": {
+			global: &ClusterGatewayProxyConfiguration{},
+			cluster: &ClusterGatewayProxyConfiguration{Spec: ClusterGatewayProxyConfigurationSpec{
+				ClientIdentityExchanger: ClientIdentityExchanger{Rules: []ClientIdentityExchangeRule{{
+					Name:   "no-target",
+					Type:   StaticMappingIdentityExchanger,
+					Source: &IdentityExchangerSource{Group: pointer.String("team-a")},
+				}}},
+			}},
+			groups:       []string{"team-a"},
+			gate:         true,
+			expectedCode: http.StatusInternalServerError,
+		},
 		"an exchanger rule still applies first": {
 			global: func() *ClusterGatewayProxyConfiguration {
 				c := penetrate("team-a")

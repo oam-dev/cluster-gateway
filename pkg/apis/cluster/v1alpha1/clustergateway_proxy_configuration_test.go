@@ -232,6 +232,48 @@ spec:
 `,
 			err: "spec.clientIdentityPenetration.groups[1] is empty",
 		},
+		"a group with surrounding spaces is refused": {
+			file: `spec:
+  clientIdentityPenetration:
+    groups: [" team-a"]
+`,
+			err: "spec.clientIdentityPenetration.groups[0] \" team-a\" has surrounding spaces",
+		},
+		"an unknown rule type is refused": {
+			file: `spec:
+  clientIdentityExchanger:
+    rules:
+      - name: platform
+        type: Privileged
+        source:
+          group: platform
+`,
+			err: "rules[0] (platform): unknown type \"Privileged\"",
+		},
+		"a static mapping without a target is refused": {
+			file: `spec:
+  clientIdentityExchanger:
+    rules:
+      - name: mapping
+        type: StaticMappingIdentityExchanger
+        source:
+          group: platform
+`,
+			err: "rules[0] (mapping): StaticMappingIdentityExchanger has no target",
+		},
+		"a static mapping to groups without a user is refused": {
+			file: `spec:
+  clientIdentityExchanger:
+    rules:
+      - name: mapping
+        type: StaticMappingIdentityExchanger
+        source:
+          group: platform
+        target:
+          groups: [mapped]
+`,
+			err: "rules[0] (mapping): target has groups or a uid but no user",
+		},
 		"a pattern that does not compile is refused": {
 			file: `spec:
   clientIdentityExchanger:

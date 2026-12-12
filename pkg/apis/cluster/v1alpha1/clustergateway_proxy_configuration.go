@@ -137,17 +137,34 @@ func decodeStrict(bs []byte) error {
 	return decoder.Decode(&ClusterGatewayProxyConfiguration{})
 }
 
-// Validate refuses a configuration with an empty penetration group or an
-// exchange rule pattern that is not a valid regular expression.
+// Validate refuses a configuration with an empty penetration group, or an
+// exchange rule that cannot produce an identity: an unknown type, a static
+// mapping without a target or without a user, or a pattern that is not a
+// valid regular expression.
 func (in *ClusterGatewayProxyConfiguration) Validate() error {
 	if penetration := in.Spec.ClientIdentityPenetration; penetration != nil {
 		for i, group := range penetration.Groups {
 			if strings.TrimSpace(group) == "" {
 				return fmt.Errorf("spec.clientIdentityPenetration.groups[%d] is empty", i)
 			}
+			if strings.TrimSpace(group) != group {
+				return fmt.Errorf("spec.clientIdentityPenetration.groups[%d] %q has surrounding spaces", i, group)
+			}
 		}
 	}
 	for i, rule := range in.Spec.ClientIdentityExchanger.Rules {
+		switch rule.Type {
+		case PrivilegedIdentityExchanger, ExternalIdentityExchanger:
+		case StaticMappingIdentityExchanger:
+			if rule.Target == nil {
+				return fmt.Errorf("spec.clientIdentityExchanger.rules[%d] (%s): %s has no target", i, rule.Name, rule.Type)
+			}
+			if rule.Target.User == "" && (len(rule.Target.Groups) > 0 || rule.Target.UID != "") {
+				return fmt.Errorf("spec.clientIdentityExchanger.rules[%d] (%s): target has groups or a uid but no user", i, rule.Name)
+			}
+		default:
+			return fmt.Errorf("spec.clientIdentityExchanger.rules[%d] (%s): unknown type %q", i, rule.Name, rule.Type)
+		}
 		if rule.Source == nil {
 			continue
 		}
@@ -201,6 +218,9 @@ func exchangeIdentity(rule *ClientIdentityExchangeRule, userInfo user.Info, clus
 	case PrivilegedIdentityExchanger:
 		return true, &rest.ImpersonationConfig{}, nil
 	case StaticMappingIdentityExchanger:
+		if rule.Target == nil {
+			return true, nil, fmt.Errorf("StaticMappingIdentityExchanger has no target")
+		}
 		return true, &rest.ImpersonationConfig{
 			UserName: rule.Target.User,
 			Groups:   rule.Target.Groups,

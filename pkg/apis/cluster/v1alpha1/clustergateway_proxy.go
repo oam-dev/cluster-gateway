@@ -386,6 +386,9 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) (restclient.Imp
 			if err != nil {
 				return restclient.ImpersonationConfig{}, errors.Wrapf(err, "rule `%s` in the proxy config from cluster `%s`", ruleName, p.clusterGateway.Name)
 			}
+			if err := checkProjectedIdentity(projected); err != nil {
+				return restclient.ImpersonationConfig{}, errors.Wrapf(err, "rule `%s` in the proxy config from cluster `%s`", ruleName, p.clusterGateway.Name)
+			}
 			klog.Infof("identity exchanged with rule `%s` in the proxy config from cluster `%s`", ruleName, p.clusterGateway.Name)
 			return *projected, nil
 		}
@@ -396,6 +399,9 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) (restclient.Imp
 	}
 	if matched {
 		if err != nil {
+			return restclient.ImpersonationConfig{}, errors.Wrapf(err, "rule `%s` in the proxy config from global config", ruleName)
+		}
+		if err := checkProjectedIdentity(projected); err != nil {
 			return restclient.ImpersonationConfig{}, errors.Wrapf(err, "rule `%s` in the proxy config from global config", ruleName)
 		}
 		klog.Infof("identity exchanged with rule `%s` in the proxy config from global config", ruleName)
@@ -411,6 +417,17 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) (restclient.Imp
 		Groups:   user.GetGroups(),
 		Extra:    user.GetExtra(),
 	}, nil
+}
+
+// checkProjectedIdentity refuses an identity with groups or a UID but no user
+// name: client-go sends no impersonation headers for an empty user name, so
+// the request would be sent as the cluster's credential. An empty identity is
+// the PrivilegedIdentityExchanger's, which uses the credential on purpose.
+func checkProjectedIdentity(projected *restclient.ImpersonationConfig) error {
+	if projected.UserName == "" && (len(projected.Groups) > 0 || projected.UID != "" || len(projected.Extra) > 0) {
+		return errors.New("the exchanged identity has no user name")
+	}
+	return nil
 }
 
 // NewClusterGatewayProxyRequestEscaper wrap the base http.Handler and escape
