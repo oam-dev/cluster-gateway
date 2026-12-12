@@ -138,6 +138,12 @@ recognize the identity in the incoming requests and use the [impersonation mecha
 to send requests to managed clusters with identity impersonated. By default,
 the impersonated identity is consistent with the identity in the incoming requests.
 
+To pass the identity of some callers only, leave the feature flag off and list their groups under
+`spec.clientIdentityPenetration.groups` in the global proxy configuration (`--cluster-gateway-proxy-config`, below). A caller
+in any listed group is impersonated. Every other caller keeps the current behaviour: it is impersonated only when it asks with
+`impersonate=true`. The exchange rules still apply first, so a caller matched by a rule gets that rule's identity, and a matched
+rule that fails refuses the request. See the [example](https://github.com/oam-dev/cluster-gateway/tree/master/examples/client-identity-penetration/config.yaml).
+
 In the cases that the identity in different clusters are not aligned, the [ClientIdentityExchanger](https://github.com/oam-dev/cluster-gateway/issues/120)
 feature would be helpful to make projections. You can use either the global configuration
 or the cluster configuration for declaring the identity exchange rules, like the given 
@@ -145,3 +151,11 @@ or the cluster configuration for declaring the identity exchange rules, like the
 For global configuration, you need to set up the `--cluster-gateway-proxy-config=<the configuration file path>`
 to enable it. For cluster configuration, you can set the annotation `cluster.core.oam.dev/cluster-gateway-proxy-configuration`
 value to enable the configuration for the requests to the attached cluster.
+
+The global configuration is read once, at startup: the gateway logs the groups it impersonates, warns about keys it does not
+know, and does not start with an empty group, a group with surrounding spaces, or an exchange rule that cannot produce an
+identity (an unknown type, a static mapping without a target user, or a pattern that is not a valid regular expression).
+An `ExternalIdentityExchanger` rule, which is not implemented, is accepted at startup and refuses the requests it matches. In
+a cluster configuration, such a pattern matches no caller, and a static mapping without a target, or whose identity has no
+user name, refuses the requests it matches. Impersonation headers sent by the caller are not forwarded, and a caller with no user name is refused when its
+identity would be passed.
