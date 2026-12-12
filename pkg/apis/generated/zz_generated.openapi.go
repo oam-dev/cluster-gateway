@@ -31,6 +31,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 	return map[string]common.OpenAPIDefinition{
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClientIdentityExchangeRule":                      schema_pkg_apis_cluster_v1alpha1_ClientIdentityExchangeRule(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClientIdentityExchanger":                         schema_pkg_apis_cluster_v1alpha1_ClientIdentityExchanger(ref),
+		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClientIdentityPenetrationConfig":                 schema_pkg_apis_cluster_v1alpha1_ClientIdentityPenetrationConfig(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterAccess":                                   schema_pkg_apis_cluster_v1alpha1_ClusterAccess(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterAccessCredential":                         schema_pkg_apis_cluster_v1alpha1_ClusterAccessCredential(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpoint":                                 schema_pkg_apis_cluster_v1alpha1_ClusterEndpoint(ref),
@@ -183,6 +184,32 @@ func schema_pkg_apis_cluster_v1alpha1_ClientIdentityExchanger(ref common.Referen
 		},
 		Dependencies: []string{
 			"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClientIdentityExchangeRule"},
+	}
+}
+
+func schema_pkg_apis_cluster_v1alpha1_ClientIdentityPenetrationConfig(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ClientIdentityPenetrationConfig selects the callers whose requests are sent to the managed cluster as themselves, impersonated with the cluster's credential, instead of as the credential's own identity. A caller in any of Groups is selected. The ClientIdentityExchanger rules still apply first.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"groups": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 }
 
@@ -460,12 +487,18 @@ func schema_pkg_apis_cluster_v1alpha1_ClusterGatewayProxyConfigurationSpec(ref c
 							Ref:     ref("github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClientIdentityExchanger"),
 						},
 					},
+					"clientIdentityPenetration": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientIdentityPenetration forwards the identity of the callers it lists to the managed cluster, as the ClientIdentityPenetration feature gate does for every caller. It is read from the global configuration (--cluster-gateway-proxy-config) only.",
+							Ref:         ref("github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClientIdentityPenetrationConfig"),
+						},
+					},
 				},
 				Required: []string{"clientIdentityExchanger"},
 			},
 		},
 		Dependencies: []string{
-			"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClientIdentityExchanger"},
+			"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClientIdentityExchanger", "github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClientIdentityPenetrationConfig"},
 	}
 }
 
