@@ -9,6 +9,28 @@ import (
 	"k8s.io/klog/v2"
 )
 
+func flagHelpSection(help, name string) string {
+	lines := strings.Split(help, "\n")
+	prefix := "  -" + name
+	var section []string
+	inSection := false
+	for _, line := range lines {
+		if strings.HasPrefix(line, prefix) &&
+			(len(line) == len(prefix) || line[len(prefix)] == ' ' || line[len(prefix)] == '=') {
+			inSection = true
+			section = append(section, line)
+			continue
+		}
+		if inSection {
+			if strings.HasPrefix(line, "  -") {
+				break
+			}
+			section = append(section, line)
+		}
+	}
+	return strings.Join(section, "\n")
+}
+
 func TestConfigureKlogFlagDefaultsUpdatesDefValueAndHelp(t *testing.T) {
 	fs := flag.NewFlagSet("addon-manager", flag.ContinueOnError)
 	klog.InitFlags(fs)
@@ -49,14 +71,16 @@ func TestConfigureKlogFlagDefaultsUpdatesDefValueAndHelp(t *testing.T) {
 	fs.PrintDefaults()
 	help := buf.String()
 
-	if strings.Contains(help, "legacy_stderr_threshold_behavior") {
-		for _, line := range strings.Split(help, "\n") {
-			if strings.Contains(line, "legacy_stderr_threshold_behavior") && strings.Contains(line, "default true") {
-				t.Errorf("help still shows legacy_stderr_threshold_behavior default true: %s", line)
-			}
-		}
+	legacySection := flagHelpSection(help, "legacy_stderr_threshold_behavior")
+	if legacySection == "" {
+		t.Fatalf("help output missing legacy_stderr_threshold_behavior section:\n%s", help)
 	}
-	if !strings.Contains(help, "default INFO") {
-		t.Errorf("help output does not show stderrthreshold default INFO:\n%s", help)
+	if strings.Contains(legacySection, "default true") {
+		t.Errorf("legacy_stderr_threshold_behavior help section still shows default true:\n%s", legacySection)
+	}
+
+	threshSection := flagHelpSection(help, "stderrthreshold")
+	if !strings.Contains(threshSection, "default INFO") || strings.Contains(threshSection, "default ERROR") {
+		t.Errorf("stderrthreshold help section = %q, want default INFO without default ERROR", threshSection)
 	}
 }
