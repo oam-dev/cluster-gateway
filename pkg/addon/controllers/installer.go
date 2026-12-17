@@ -374,8 +374,13 @@ func (c *ClusterGatewayInstaller) copySecretForManagedServiceAccount(addon *addo
 			return errors.Wrapf(err, "failed to create the cluster secret")
 		}
 	} else {
-		if bytes.Equal(secret.Data[corev1.ServiceAccountTokenKey], currentSecret.Data[corev1.ServiceAccountTokenKey]) {
+		if bytes.Equal(secret.Data[corev1.ServiceAccountTokenKey], currentSecret.Data[corev1.ServiceAccountTokenKey]) &&
+			bytes.Equal(secret.Data[corev1.ServiceAccountRootCAKey], currentSecret.Data[corev1.ServiceAccountRootCAKey]) {
 			return nil // no need for an update
+		}
+		currentSecret = currentSecret.DeepCopy()
+		if currentSecret.Data == nil {
+			currentSecret.Data = map[string][]byte{}
 		}
 		currentSecret.Data[corev1.ServiceAccountRootCAKey] = secret.Data[corev1.ServiceAccountRootCAKey]
 		currentSecret.Data[corev1.ServiceAccountTokenKey] = secret.Data[corev1.ServiceAccountTokenKey]

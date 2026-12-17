@@ -84,9 +84,20 @@ func NewConfigFromCluster(ctx context.Context, c *ClusterGateway) (*restclient.C
 			cfg.Proxy = http.ProxyURL(_url)
 		}
 	case ClusterEndpointTypeClusterProxy:
-		cfg.Host = c.Name // the same as the cluster name
-		cfg.Insecure = true
-		cfg.CAData = nil
+		// The tunnel routes by the cluster's name, and any proxy agent can
+		// claim a name, so the server is trusted only if it proves to be the
+		// cluster's kube-apiserver.
+		cfg.Host = c.Name
+		proxyEndpoint := c.Spec.Access.Endpoint.ClusterProxy
+		switch {
+		case proxyEndpoint != nil && proxyEndpoint.Insecure != nil && *proxyEndpoint.Insecure:
+			cfg.Insecure = true
+		case proxyEndpoint != nil && len(proxyEndpoint.CABundle) > 0:
+			cfg.CAData = proxyEndpoint.CABundle
+			cfg.ServerName = ClusterProxyServerName
+		default:
+			return nil, errors.Errorf("cluster %s is reached through cluster-proxy and has no CA to verify its kube-apiserver with: add the CA to its secret as ca.crt, or set insecure-skip-tls-verify to true there", c.Name)
+		}
 		dail, err := DialerGetter(ctx)
 		if err != nil {
 			return nil, err

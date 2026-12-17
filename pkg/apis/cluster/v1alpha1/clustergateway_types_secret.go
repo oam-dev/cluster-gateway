@@ -162,6 +162,10 @@ func (in *ClusterGateway) ConvertToTable(ctx context.Context, object runtime.Obj
 	}
 }
 
+// SecretKeyInsecureSkipTLSVerify, set to "true" in a ClusterProxy cluster's
+// secret, skips verifying its kube-apiserver's certificate.
+const SecretKeyInsecureSkipTLSVerify = "insecure-skip-tls-verify"
+
 // convertFromSecret builds a ClusterGateway from its backing secret. With
 // withCredential false the result carries the credential type only, which is
 // the form that is safe to serve to API clients.
@@ -227,8 +231,19 @@ func convert(caData []byte, apiServerEndpoint string, insecure bool, secret *v1.
 	}
 	switch ClusterEndpointType(endpointType) {
 	case ClusterEndpointTypeClusterProxy:
+		// The secret's CA comes first: the tunnel reaches the in-cluster
+		// kube-apiserver, and a managed cluster's CA is for its external URL.
+		proxyCA, _, _ := getEndpointFromSecret(secret)
+		if len(proxyCA) == 0 {
+			proxyCA = caData
+		}
+		proxyEndpoint := &ClusterEndpointClusterProxy{CABundle: proxyCA}
+		if insecure, _ := strconv.ParseBool(string(secret.Data[SecretKeyInsecureSkipTLSVerify])); insecure {
+			proxyEndpoint.Insecure = pointer.Bool(true)
+		}
 		c.Spec.Access.Endpoint = &ClusterEndpoint{
-			Type: ClusterEndpointType(endpointType),
+			Type:         ClusterEndpointType(endpointType),
+			ClusterProxy: proxyEndpoint,
 		}
 	case ClusterEndpointTypeConst:
 		fallthrough // backward compatibility
