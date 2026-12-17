@@ -91,6 +91,9 @@ type ClusterEndpoint struct {
 	Type ClusterEndpointType `json:"type"`
 	// Const prescribes fixed endpoint for requesting target clusters.
 	Const *ClusterEndpointConst `json:"const,omitempty"`
+	// ClusterProxy prescribes how the cluster's kube-apiserver is verified
+	// when it is requested through the cluster-proxy tunnel.
+	ClusterProxy *ClusterEndpointClusterProxy `json:"clusterProxy,omitempty"`
 }
 
 const (
@@ -102,6 +105,23 @@ const (
 	// required under ClusterProxy mode.
 	ClusterEndpointTypeClusterProxy ClusterEndpointType = "ClusterProxy"
 )
+
+// ClusterProxyServerName is the name kube-apiserver's serving certificate is
+// verified against through the cluster-proxy tunnel. The tunnel routes by the
+// cluster's name, which the certificate does not carry, and the proxy agent
+// forwards to the in-cluster Service, which every kube-apiserver certificate
+// names.
+const ClusterProxyServerName = "kubernetes.default.svc"
+
+type ClusterEndpointClusterProxy struct {
+	// CABundle is used for verifying cluster's serving CA certificate,
+	// presented through the tunnel.
+	CABundle []byte `json:"caBundle,omitempty"`
+	// Insecure indicates the cluster should be access'd w/o verifying
+	// CA certificate at client-side. Without it, a cluster with no CABundle
+	// is refused.
+	Insecure *bool `json:"insecure,omitempty"`
+}
 
 type ClusterEndpointConst struct {
 	// Address is a qualified hostname for accessing the local kube-apiserver.

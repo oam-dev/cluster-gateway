@@ -180,7 +180,75 @@ func TestConvertSecretToGateway(t *testing.T) {
 							},
 						},
 						Endpoint: &ClusterEndpoint{
-							Type: ClusterEndpointTypeClusterProxy,
+							Type:         ClusterEndpointTypeClusterProxy,
+							ClusterProxy: &ClusterEndpointClusterProxy{CABundle: []byte(testCAData)},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "cluster proxy egress conversion set insecure",
+			inputSecret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: testNamespace,
+					Name:      testName,
+					Labels: map[string]string{
+						common.LabelKeyClusterCredentialType: string(CredentialTypeServiceAccountToken),
+						common.LabelKeyClusterEndpointType:   string(ClusterEndpointTypeClusterProxy),
+					},
+				},
+				Data: map[string][]byte{
+					"token":                    []byte(testToken),
+					"insecure-skip-tls-verify": []byte("true"),
+				},
+			},
+			expected: &ClusterGateway{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: testName,
+				},
+				Spec: ClusterGatewaySpec{
+					Access: ClusterAccess{
+						Credential: &ClusterAccessCredential{
+							Type:                CredentialTypeServiceAccountToken,
+							ServiceAccountToken: testToken,
+						},
+						Endpoint: &ClusterEndpoint{
+							Type:         ClusterEndpointTypeClusterProxy,
+							ClusterProxy: &ClusterEndpointClusterProxy{Insecure: pointer.Bool(true)},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "cluster proxy egress conversion with no CA is not insecure",
+			inputSecret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: testNamespace,
+					Name:      testName,
+					Labels: map[string]string{
+						common.LabelKeyClusterCredentialType: string(CredentialTypeServiceAccountToken),
+						common.LabelKeyClusterEndpointType:   string(ClusterEndpointTypeClusterProxy),
+					},
+				},
+				Data: map[string][]byte{
+					"token": []byte(testToken),
+				},
+			},
+			expected: &ClusterGateway{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: testName,
+				},
+				Spec: ClusterGatewaySpec{
+					Access: ClusterAccess{
+						Credential: &ClusterAccessCredential{
+							Type:                CredentialTypeServiceAccountToken,
+							ServiceAccountToken: testToken,
+						},
+						Endpoint: &ClusterEndpoint{
+							Type:         ClusterEndpointTypeClusterProxy,
+							ClusterProxy: &ClusterEndpointClusterProxy{},
 						},
 					},
 				},
@@ -490,6 +558,83 @@ func TestConvertSecretAndClusterToGateway(t *testing.T) {
 								CABundle: []byte(testCAData),
 								Address:  testEndpoint,
 							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "cluster proxy egress takes the secret's CA over the managed cluster's",
+			inputSecret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: testNamespace,
+					Name:      testName,
+					Labels: map[string]string{
+						common.LabelKeyClusterCredentialType: string(CredentialTypeServiceAccountToken),
+						common.LabelKeyClusterEndpointType:   string(ClusterEndpointTypeClusterProxy),
+					},
+				},
+				Data: map[string][]byte{
+					"token":  []byte(testToken),
+					"ca.crt": []byte("in-cluster CA"),
+				},
+			},
+			inputCluster: &clusterv1.ManagedCluster{
+				Spec: clusterv1.ManagedClusterSpec{
+					ManagedClusterClientConfigs: []clusterv1.ClientConfig{
+						{URL: testEndpoint, CABundle: []byte("external CA")},
+					},
+				},
+			},
+			expected: &ClusterGateway{
+				ObjectMeta: metav1.ObjectMeta{Name: testName},
+				Spec: ClusterGatewaySpec{
+					Access: ClusterAccess{
+						Credential: &ClusterAccessCredential{
+							Type:                CredentialTypeServiceAccountToken,
+							ServiceAccountToken: testToken,
+						},
+						Endpoint: &ClusterEndpoint{
+							Type:         ClusterEndpointTypeClusterProxy,
+							ClusterProxy: &ClusterEndpointClusterProxy{CABundle: []byte("in-cluster CA")},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "cluster proxy egress falls back to the managed cluster's CA",
+			inputSecret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: testNamespace,
+					Name:      testName,
+					Labels: map[string]string{
+						common.LabelKeyClusterCredentialType: string(CredentialTypeServiceAccountToken),
+						common.LabelKeyClusterEndpointType:   string(ClusterEndpointTypeClusterProxy),
+					},
+				},
+				Data: map[string][]byte{
+					"token": []byte(testToken),
+				},
+			},
+			inputCluster: &clusterv1.ManagedCluster{
+				Spec: clusterv1.ManagedClusterSpec{
+					ManagedClusterClientConfigs: []clusterv1.ClientConfig{
+						{URL: testEndpoint, CABundle: []byte(testCAData)},
+					},
+				},
+			},
+			expected: &ClusterGateway{
+				ObjectMeta: metav1.ObjectMeta{Name: testName},
+				Spec: ClusterGatewaySpec{
+					Access: ClusterAccess{
+						Credential: &ClusterAccessCredential{
+							Type:                CredentialTypeServiceAccountToken,
+							ServiceAccountToken: testToken,
+						},
+						Endpoint: &ClusterEndpoint{
+							Type:         ClusterEndpointTypeClusterProxy,
+							ClusterProxy: &ClusterEndpointClusterProxy{CABundle: []byte(testCAData)},
 						},
 					},
 				},

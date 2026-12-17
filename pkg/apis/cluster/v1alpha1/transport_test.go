@@ -2,8 +2,17 @@ package v1alpha1
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
@@ -156,7 +165,7 @@ func TestClusterRestConfigConversion(t *testing.T) {
 			},
 		},
 		{
-			name: "cluster-proxy egress should work",
+			name: "cluster-proxy egress should verify the cluster's CA",
 			clusterGateway: &ClusterGateway{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "my-cluster",
@@ -164,7 +173,38 @@ func TestClusterRestConfigConversion(t *testing.T) {
 				Spec: ClusterGatewaySpec{
 					Access: ClusterAccess{
 						Endpoint: &ClusterEndpoint{
-							Type: ClusterEndpointTypeClusterProxy,
+							Type:         ClusterEndpointTypeClusterProxy,
+							ClusterProxy: &ClusterEndpointClusterProxy{CABundle: testCAData},
+						},
+						Credential: &ClusterAccessCredential{
+							Type:                CredentialTypeServiceAccountToken,
+							ServiceAccountToken: testToken,
+						},
+					},
+				},
+			},
+			expectedCfg: &rest.Config{
+				Host:        "my-cluster",
+				Timeout:     40 * time.Second,
+				BearerToken: testToken,
+				Dial:        testDialFunc,
+				TLSClientConfig: rest.TLSClientConfig{
+					ServerName: ClusterProxyServerName,
+					CAData:     testCAData,
+				},
+			},
+		},
+		{
+			name: "cluster-proxy egress set insecure should skip verifying",
+			clusterGateway: &ClusterGateway{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "my-cluster",
+				},
+				Spec: ClusterGatewaySpec{
+					Access: ClusterAccess{
+						Endpoint: &ClusterEndpoint{
+							Type:         ClusterEndpointTypeClusterProxy,
+							ClusterProxy: &ClusterEndpointClusterProxy{Insecure: pointer.Bool(true)},
 						},
 						Credential: &ClusterAccessCredential{
 							Type:                CredentialTypeServiceAccountToken,
@@ -182,6 +222,26 @@ func TestClusterRestConfigConversion(t *testing.T) {
 					Insecure: true,
 				},
 			},
+		},
+		{
+			name: "cluster-proxy egress with no CA should fail",
+			clusterGateway: &ClusterGateway{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "my-cluster",
+				},
+				Spec: ClusterGatewaySpec{
+					Access: ClusterAccess{
+						Endpoint: &ClusterEndpoint{
+							Type: ClusterEndpointTypeClusterProxy,
+						},
+						Credential: &ClusterAccessCredential{
+							Type:                CredentialTypeServiceAccountToken,
+							ServiceAccountToken: testToken,
+						},
+					},
+				},
+			},
+			expectFailure: true,
 		},
 		{
 			name: "proxy-url should work",
@@ -307,4 +367,150 @@ func TestClusterRestConfigConversion(t *testing.T) {
 		})
 	}
 
+}
+
+// testCA issues serving certificates for tests.
+type testCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+	pem  []byte
+}
+
+func newTestCA(t *testing.T) *testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return &testCA{cert: cert, key: key, pem: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+}
+
+func (ca *testCA) issue(t *testing.T, dnsName string) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "kube-apiserver"},
+		DNSNames:     []string{dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	require.NoError(t, err)
+	cert, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
+	require.NoError(t, err)
+	return cert
+}
+
+// TestClusterProxyVerifiesClusterCA stands a TLS server in for whatever the
+// tunnel connects to, and checks the gateway trusts it only when it presents
+// a certificate from the cluster's own CA for the in-cluster API server name.
+func TestClusterProxyVerifiesClusterCA(t *testing.T) {
+	ca := newTestCA(t)
+	clusterCA := ca.pem
+	clusterCert := ca.issue(t, ClusterProxyServerName)
+	otherCACert := newTestCA(t).issue(t, ClusterProxyServerName)
+	// The cluster's CA, but a certificate for the cluster's name, which is
+	// what the tunnel routes by and not what kube-apiserver serves.
+	wrongNameCert := ca.issue(t, "s2")
+
+	serve := func(t *testing.T, cert tls.Certificate) *httptest.Server {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	gateway := func(endpoint *ClusterEndpointClusterProxy) *ClusterGateway {
+		return &ClusterGateway{
+			ObjectMeta: metav1.ObjectMeta{Name: "s2"},
+			Spec: ClusterGatewaySpec{
+				Access: ClusterAccess{
+					Endpoint: &ClusterEndpoint{
+						Type:         ClusterEndpointTypeClusterProxy,
+						ClusterProxy: endpoint,
+					},
+					Credential: &ClusterAccessCredential{
+						Type:                CredentialTypeServiceAccountToken,
+						ServiceAccountToken: "s2-token",
+					},
+				},
+			},
+		}
+	}
+	// request sends a request through a tunnel that lands on srv, whatever
+	// address the gateway asks for.
+	request := func(t *testing.T, srv *httptest.Server, gw *ClusterGateway) error {
+		defer func(orig func(context.Context) (k8snet.DialFunc, error)) { DialerGetter = orig }(DialerGetter)
+		DialerGetter = func(ctx context.Context) (k8snet.DialFunc, error) {
+			return func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+			}, nil
+		}
+		cfg, err := NewConfigFromCluster(context.Background(), gw)
+		if err != nil {
+			return err
+		}
+		rt, err := rest.TransportFor(cfg)
+		require.NoError(t, err)
+		u, err := GetEndpointURL(gw)
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodGet, u.String()+"/healthz", nil)
+		require.NoError(t, err)
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			return err
+		}
+		_ = resp.Body.Close()
+		return nil
+	}
+
+	t.Run("a server with the cluster's CA is trusted", func(t *testing.T) {
+		srv := serve(t, clusterCert)
+		assert.NoError(t, request(t, srv, gateway(&ClusterEndpointClusterProxy{CABundle: clusterCA})))
+	})
+	t.Run("a server with another CA's certificate is refused", func(t *testing.T) {
+		srv := serve(t, otherCACert)
+		err := request(t, srv, gateway(&ClusterEndpointClusterProxy{CABundle: clusterCA}))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "certificate signed by unknown authority")
+	})
+	t.Run("the certificate is verified for the in-cluster API server name", func(t *testing.T) {
+		srv := serve(t, wrongNameCert)
+		err := request(t, srv, gateway(&ClusterEndpointClusterProxy{CABundle: clusterCA}))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), ClusterProxyServerName)
+	})
+	t.Run("a cluster with no CA is refused", func(t *testing.T) {
+		srv := serve(t, otherCACert)
+		for _, endpoint := range []*ClusterEndpointClusterProxy{nil, {}, {Insecure: pointer.Bool(false)}} {
+			err := request(t, srv, gateway(endpoint))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "no CA")
+		}
+	})
+	t.Run("a cluster set insecure explicitly is not verified", func(t *testing.T) {
+		srv := serve(t, otherCACert)
+		assert.NoError(t, request(t, srv, gateway(&ClusterEndpointClusterProxy{Insecure: pointer.Bool(true)})))
+	})
 }

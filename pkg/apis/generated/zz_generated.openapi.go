@@ -35,6 +35,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterAccess":                                   schema_pkg_apis_cluster_v1alpha1_ClusterAccess(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterAccessCredential":                         schema_pkg_apis_cluster_v1alpha1_ClusterAccessCredential(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpoint":                                 schema_pkg_apis_cluster_v1alpha1_ClusterEndpoint(ref),
+		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpointClusterProxy":                     schema_pkg_apis_cluster_v1alpha1_ClusterEndpointClusterProxy(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpointConst":                            schema_pkg_apis_cluster_v1alpha1_ClusterEndpointConst(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGateway":                                  schema_pkg_apis_cluster_v1alpha1_ClusterGateway(ref),
 		"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterGatewayList":                              schema_pkg_apis_cluster_v1alpha1_ClusterGatewayList(ref),
@@ -294,12 +295,44 @@ func schema_pkg_apis_cluster_v1alpha1_ClusterEndpoint(ref common.ReferenceCallba
 							Ref:         ref("github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpointConst"),
 						},
 					},
+					"clusterProxy": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClusterProxy prescribes how the cluster's kube-apiserver is verified when it is requested through the cluster-proxy tunnel.",
+							Ref:         ref("github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpointClusterProxy"),
+						},
+					},
 				},
 				Required: []string{"type"},
 			},
 		},
 		Dependencies: []string{
-			"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpointConst"},
+			"github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpointClusterProxy", "github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1.ClusterEndpointConst"},
+	}
+}
+
+func schema_pkg_apis_cluster_v1alpha1_ClusterEndpointClusterProxy(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"caBundle": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CABundle is used for verifying cluster's serving CA certificate, presented through the tunnel.",
+							Type:        []string{"string"},
+							Format:      "byte",
+						},
+					},
+					"insecure": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Insecure indicates the cluster should be access'd w/o verifying CA certificate at client-side. Without it, a cluster with no CABundle is refused.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
 	}
 }
 

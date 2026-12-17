@@ -57,6 +57,12 @@ func ValidateClusterGatewaySpecAccess(c *ClusterAccess, path *field.Path) field.
 			(c.Endpoint.Const.Insecure == nil || *c.Endpoint.Const.Insecure == false) {
 			errs = append(errs, field.Required(path.Child("caBundle"), "required for non-insecure endpoint"))
 		}
+	case ClusterEndpointTypeClusterProxy:
+		proxyEndpoint := c.Endpoint.ClusterProxy
+		if proxyEndpoint == nil || (len(proxyEndpoint.CABundle) == 0 &&
+			(proxyEndpoint.Insecure == nil || !*proxyEndpoint.Insecure)) {
+			errs = append(errs, field.Required(path.Child("endpoint", "clusterProxy", "caBundle"), "required for non-insecure endpoint"))
+		}
 	}
 	if c.Credential != nil {
 		errs = append(errs, ValidateClusterGatewaySpecAccessCredential(c.Credential, path.Child("credential"))...)
