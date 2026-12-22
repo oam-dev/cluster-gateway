@@ -109,6 +109,9 @@ func (c *ClusterGatewayProxy) Connect(ctx context.Context, id string, options ru
 	}
 	clusterGateway, err := c.Parent.getWithCredential(ctx, id)
 	if err != nil {
+		if errors.Is(err, errExecCredentialsDisabled) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("no such cluster %v", id)
 	}
 

@@ -80,7 +80,8 @@ const (
 	CredentialTypeX509Certificate CredentialType = "X509Certificate"
 	// CredentialTypeDynamic means that a credential will be issued before
 	// accessing the cluster. The generated credential can be either a service
-	// account token or X509 certificate and key.
+	// account token or X509 certificate and key. It needs the feature gate
+	// ExecCredentials.
 	CredentialTypeDynamic CredentialType = "Dynamic"
 )
 

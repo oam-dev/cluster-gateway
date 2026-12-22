@@ -45,6 +45,14 @@ const (
 	// SecretCache runs a OCM ManagedCluster informer inside the apiserver which
 	// provides a cache for reading ManagedCluster.
 	OCMClusterCache featuregate.Feature = "OCMClusterCache"
+
+	// owner: @briankane
+	// alpha: v1.11.0
+	//
+	// ExecCredentials enables the "Dynamic" credential type, by which the gateway
+	// runs the command named in a cluster's secret to get its credential. The
+	// command runs in the gateway's container, with the gateway's permissions.
+	ExecCredentials featuregate.Feature = "ExecCredentials"
 )
 
 var DefaultKubeFedFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
@@ -52,4 +60,5 @@ var DefaultKubeFedFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec
 	SecretCache:               {Default: true, PreRelease: featuregate.Beta},
 	ClientIdentityPenetration: {Default: false, PreRelease: featuregate.Alpha},
 	OCMClusterCache:           {Default: true, PreRelease: featuregate.Beta},
+	ExecCredentials:           {Default: false, PreRelease: featuregate.Alpha},
 }

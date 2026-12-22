@@ -19,3 +19,6 @@ ocmIntegration:
 featureGate:
   healthiness: false
   secretCache: false
+  # Let clusters use the credential type Dynamic: the gateway then runs the command named in the cluster's
+  # secret, so whoever can write secrets in secretNamespace can run commands as the gateway.
+  execCredentials: false
