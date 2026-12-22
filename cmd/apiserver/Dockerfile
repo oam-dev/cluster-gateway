@@ -34,13 +34,21 @@ RUN CGO_ENABLED=0 \
         -o patch \
         hack/patch/main.go
 
-# Pinned by digest: the runtime's CA bundle is what the gateway trusts when it connects to managed
-# clusters, so a rebuild mustn't pick up whatever alpine:3 is that day. 3.24.4,
+# Only its CA bundle is used, and that is what the gateway trusts when it connects to managed
+# clusters. Pinned by digest, so a rebuild mustn't pick up whatever alpine:3 is that day: 3.24.4,
 # ca-certificates-bundle 20261020-r0 (the eMudhra CA fix).
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS certs
 
-WORKDIR /
+# No shell or package manager. SSL_CERT_FILE in this base names the bundle copied below.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /workspace/apiserver /
 COPY --from=builder /workspace/patch /
+
+# Without --tls-cert-file the gateway writes a self-signed certificate under its working
+# directory, so that must be one any user can write to: OpenShift picks its own.
+WORKDIR /tmp
+USER 65532:65532
 
 ENTRYPOINT ["/apiserver"]
