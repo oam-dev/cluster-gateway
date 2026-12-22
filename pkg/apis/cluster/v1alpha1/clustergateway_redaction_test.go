@@ -3,6 +3,7 @@ package v1alpha1
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,10 +12,13 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/registry/rest"
+	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/component-base/featuregate/testing"
 
 	"github.com/oam-dev/cluster-gateway/pkg/common"
 	"github.com/oam-dev/cluster-gateway/pkg/config"
+	"github.com/oam-dev/cluster-gateway/pkg/featuregates"
 	"github.com/oam-dev/cluster-gateway/pkg/options"
 	"github.com/oam-dev/cluster-gateway/pkg/util/cert"
 	"github.com/oam-dev/cluster-gateway/pkg/util/singleton"
@@ -126,6 +130,7 @@ func TestReadsNeverReturnCredential(t *testing.T) {
 
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			k8stesting.SetFeatureGateDuringTest(t, feature.DefaultMutableFeatureGate, featuregates.ExecCredentials, true)
 			// The exec helper caches issued credentials by cluster name.
 			name := "redaction-" + string(rune('a'+i))
 			useClusterSecrets(t, clusterSecret(name, c.credentialType, c.data))
@@ -172,6 +177,7 @@ func TestReadsNeverReturnCredential(t *testing.T) {
 // A read must not run the external command of a Dynamic credential: nothing
 // in the response needs it, and it would mint a credential per read.
 func TestReadsDoNotIssueDynamicCredential(t *testing.T) {
+	k8stesting.SetFeatureGateDuringTest(t, feature.DefaultMutableFeatureGate, featuregates.ExecCredentials, true)
 	const name = "redaction-no-exec"
 	execConfig := `{"apiVersion": "client.authentication.k8s.io/v1beta1", "kind": "ExecConfig", "command": "/nonexistent/cluster-gateway-test-command"}`
 	useClusterSecrets(t, clusterSecret(name, CredentialTypeDynamic, map[string][]byte{"exec": []byte(execConfig)}))
@@ -198,4 +204,23 @@ func TestReadRejectsUnrecognizedCredentialType(t *testing.T) {
 	assert.Error(t, err)
 	_, err = storage.getWithCredential(context.TODO(), name)
 	assert.Error(t, err)
+}
+
+// Without the ExecCredentials feature gate, which is off by default, the command in a Dynamic cluster's secret
+// never runs. The cluster can still be read, and a proxied request says why it is refused.
+func TestExecCredentialsAreOffByDefault(t *testing.T) {
+	const name = "exec-off"
+	marker := filepath.Join(t.TempDir(), "ran")
+	execConfig := `{"apiVersion": "client.authentication.k8s.io/v1", "kind": "ExecConfig", "command": "touch", "args": ["` + marker + `"]}`
+	useClusterSecrets(t, clusterSecret(name, CredentialTypeDynamic, map[string][]byte{"exec": []byte(execConfig)}))
+	storage := &ClusterGateway{}
+
+	obj, err := storage.Get(context.TODO(), name, &metav1.GetOptions{})
+	require.NoError(t, err)
+	assertRedacted(t, obj.(*ClusterGateway), CredentialTypeDynamic)
+
+	_, err = (&ClusterGatewayProxy{Parent: storage}).Connect(context.TODO(), name, &ClusterGatewayProxyOptions{}, nil)
+	assert.ErrorContains(t, err, "cluster "+name)
+	assert.ErrorContains(t, err, "--feature-gates=ExecCredentials=true")
+	assert.NoFileExists(t, marker)
 }

@@ -299,6 +299,10 @@ func convert(caData []byte, apiServerEndpoint string, insecure bool, secret *v1.
 	return c, nil
 }
 
+// errExecCredentialsDisabled refuses a Dynamic credential while the ExecCredentials feature gate is off.
+var errExecCredentialsDisabled = errors.New("the credential type Dynamic runs a command in cluster-gateway and is disabled; " +
+	"enable it with --feature-gates=ExecCredentials=true")
+
 // buildCredential reads the credential of the given type from the secret.
 // With withCredential false it returns the type only: no secret data is copied
 // and, for the Dynamic type, the external command is not run.
@@ -329,6 +333,9 @@ func buildCredential(credentialType CredentialType, secret *v1.Secret, withCrede
 		}, nil
 
 	default: // CredentialTypeDynamic
+		if !utilfeature.DefaultFeatureGate.Enabled(featuregates.ExecCredentials) {
+			return nil, fmt.Errorf("cluster %s: %w", secret.Name, errExecCredentialsDisabled)
+		}
 		credential, err := buildCredentialFromExecConfig(secret)
 		if err != nil {
 			return nil, fmt.Errorf("failed to issue credential from external command: %s", err)

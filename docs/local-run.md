@@ -167,7 +167,7 @@ data:
   token: "..." # working jwt token
 ```
 
-2.3. (Alternatively) Create a secret containing an exec config to dynamically fetch the cluster credential from an external command:
+2.3. (Alternatively) Create a secret containing an exec config to dynamically fetch the cluster credential from an external command. The gateway runs the command itself, with its own permissions, so this type is off unless the gateway is started with `--feature-gates=ExecCredentials=true`. Enable it only when everyone who can write secrets in the secret namespace may run commands as the gateway:
 
 ```yaml
 apiVersion: v1

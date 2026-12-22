@@ -277,7 +277,8 @@ func TestConvertSecretToGateway(t *testing.T) {
 			},
 		},
 		{
-			name: "dynamic service account token issued from external command",
+			name:        "dynamic service account token issued from external command",
+			featureGate: featuregates.ExecCredentials,
 			inputSecret: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      testName,
@@ -314,7 +315,8 @@ func TestConvertSecretToGateway(t *testing.T) {
 			},
 		},
 		{
-			name: "dynamic x509 cert-key pair issued from external command",
+			name:        "dynamic x509 cert-key pair issued from external command",
+			featureGate: featuregates.ExecCredentials,
 			inputSecret: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      testName,
@@ -354,7 +356,8 @@ func TestConvertSecretToGateway(t *testing.T) {
 			},
 		},
 		{
-			name: "failed to fetch cluster credential from dynamic auth mode",
+			name:        "failed to fetch cluster credential from dynamic auth mode",
+			featureGate: featuregates.ExecCredentials,
 			inputSecret: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      testName,
