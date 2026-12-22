@@ -123,7 +123,6 @@ jobs:
       actions: read
       id-token: write
       packages: write
-      contents: write
     # The generator checks its own version, so it must be named by tag and not by commit.
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@v2.1.0
     with:
@@ -140,7 +139,6 @@ jobs:
       actions: read
       id-token: write
       packages: write
-      contents: write
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@v2.1.0
     with:
       image: ghcr.io/oam-dev/cluster-gateway

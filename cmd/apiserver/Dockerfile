@@ -47,8 +47,8 @@ COPY --from=builder /workspace/apiserver /
 COPY --from=builder /workspace/patch /
 
 # Without --tls-cert-file the gateway writes a self-signed certificate under its working
-# directory, so that must be one this user can write to.
-WORKDIR /home/nonroot
+# directory, so that must be one any user can write to: OpenShift picks its own.
+WORKDIR /tmp
 USER 65532:65532
 
 ENTRYPOINT ["/apiserver"]
