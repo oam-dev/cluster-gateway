@@ -81,6 +81,43 @@ func TestValidateClusterGateway(t *testing.T) {
 			wantErrs: 1,
 		},
 		{
+			name: "cluster-proxy endpoint with caBundle",
+			mutateSpec: func(spec *ClusterGatewaySpec) {
+				spec.Access.Endpoint = &ClusterEndpoint{
+					Type:         ClusterEndpointTypeClusterProxy,
+					ClusterProxy: &ClusterEndpointClusterProxy{CABundle: []byte("ca")},
+				}
+			},
+			wantErrs: 0,
+		},
+		{
+			name: "cluster-proxy endpoint set insecure",
+			mutateSpec: func(spec *ClusterGatewaySpec) {
+				spec.Access.Endpoint = &ClusterEndpoint{
+					Type:         ClusterEndpointTypeClusterProxy,
+					ClusterProxy: &ClusterEndpointClusterProxy{Insecure: pointer.Bool(true)},
+				}
+			},
+			wantErrs: 0,
+		},
+		{
+			name: "missing caBundle for empty cluster-proxy endpoint",
+			mutateSpec: func(spec *ClusterGatewaySpec) {
+				spec.Access.Endpoint = &ClusterEndpoint{
+					Type:         ClusterEndpointTypeClusterProxy,
+					ClusterProxy: &ClusterEndpointClusterProxy{},
+				}
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "missing caBundle for unset cluster-proxy endpoint",
+			mutateSpec: func(spec *ClusterGatewaySpec) {
+				spec.Access.Endpoint = &ClusterEndpoint{Type: ClusterEndpointTypeClusterProxy}
+			},
+			wantErrs: 1,
+		},
+		{
 			name: "unsupported credential type",
 			mutateSpec: func(spec *ClusterGatewaySpec) {
 				spec.Access.Credential.Type = "Bogus"
