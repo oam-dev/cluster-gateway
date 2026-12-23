@@ -325,7 +325,7 @@ func schema_pkg_apis_cluster_v1alpha1_ClusterEndpointClusterProxy(ref common.Ref
 					},
 					"insecure": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Insecure indicates the cluster should be access'd w/o verifying CA certificate at client-side. Without it, a cluster with no CABundle is refused.",
+							Description: "Insecure indicates the cluster should be accessed w/o verifying CA certificate at client-side. It wins over a CABundle, which the addon manager keeps writing into the cluster's secret. Without it, a cluster with no CABundle is refused.",
 							Type:        []string{"boolean"},
 							Format:      "",
 						},
@@ -359,7 +359,7 @@ func schema_pkg_apis_cluster_v1alpha1_ClusterEndpointConst(ref common.ReferenceC
 					},
 					"insecure": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Insecure indicates the cluster should be access'd w/o verifying CA certificate at client-side.",
+							Description: "Insecure indicates the cluster should be accessed w/o verifying CA certificate at client-side.",
 							Type:        []string{"boolean"},
 							Format:      "",
 						},

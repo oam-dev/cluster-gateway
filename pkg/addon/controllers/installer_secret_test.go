@@ -75,6 +75,9 @@ func TestCopySecretForManagedServiceAccountCopiesCA(t *testing.T) {
 			assert.Equal(t, "token", string(got.Data[corev1.ServiceAccountTokenKey]))
 			if existing == nil {
 				assert.Equal(t, string(clusterv1alpha1.ClusterEndpointTypeClusterProxy), got.Labels[common.LabelKeyClusterEndpointType])
+			} else {
+				// The lister's objects are shared, so the copy leaves them alone.
+				assert.Equal(t, "old-ca", string(existing.Data[corev1.ServiceAccountRootCAKey]))
 			}
 		})
 	}

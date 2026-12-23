@@ -512,5 +512,7 @@ func TestClusterProxyVerifiesClusterCA(t *testing.T) {
 	t.Run("a cluster set insecure explicitly is not verified", func(t *testing.T) {
 		srv := serve(t, otherCACert)
 		assert.NoError(t, request(t, srv, gateway(&ClusterEndpointClusterProxy{Insecure: pointer.Bool(true)})))
+		// The opt-out wins over a CA: the addon manager writes the CA back.
+		assert.NoError(t, request(t, srv, gateway(&ClusterEndpointClusterProxy{Insecure: pointer.Bool(true), CABundle: clusterCA})))
 	})
 }

@@ -101,7 +101,17 @@ func TestValidateClusterGateway(t *testing.T) {
 			wantErrs: 0,
 		},
 		{
-			name: "missing caBundle for non-insecure cluster-proxy endpoint",
+			name: "missing caBundle for empty cluster-proxy endpoint",
+			mutateSpec: func(spec *ClusterGatewaySpec) {
+				spec.Access.Endpoint = &ClusterEndpoint{
+					Type:         ClusterEndpointTypeClusterProxy,
+					ClusterProxy: &ClusterEndpointClusterProxy{},
+				}
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "missing caBundle for unset cluster-proxy endpoint",
 			mutateSpec: func(spec *ClusterGatewaySpec) {
 				spec.Access.Endpoint = &ClusterEndpoint{Type: ClusterEndpointTypeClusterProxy}
 			},
